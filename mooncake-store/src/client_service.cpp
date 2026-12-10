@@ -2915,21 +2915,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     if (!start_result) {
         ErrorCode err = start_result.error();
         if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
-            // The key may be an in-flight Put whose PutEnd failed (for
-            // example, OpLog backpressure left it PROCESSING). Returning
-            // success here would silently lose the object on replay. Retry
-            // PutEnd for the existing object so a retry can finish it.
-            VLOG(1) << "object_already_exists key=" << key
-                    << ", finalizing existing put";
-            auto end_result = master_client_.PutEnd(
-                ObjectMeta{key, object_checksum}, ReplicaType::ALL,
-                /*operation_id=*/"");
-            if (!end_result) {
-                LOG(ERROR) << "Failed to end existing put for key=" << key
-                           << ": " << toString(end_result.error());
-                pt_full.End(-1);
-                return tl::unexpected(end_result.error());
-            }
+            VLOG(1) << "object_already_exists key=" << key;
             pt_full.End(0);
             return {};
         }
