@@ -2169,10 +2169,99 @@ static bool OpenTransferSegment(TransferEngine& engine,
     return *out != static_cast<uint64_t>(ERR_INVALID_ARGUMENT);
 }
 
+namespace {
+
+// Aggregates the per-psegment NoF transfers of one vsegment request (one
+// child TransferFuture per stripe piece). All children are submitted before
+// returning; completion waits for every child and reports the first non-OK
+// error.
+class VSegmentNoFOperationState final : public OperationState {
+   public:
+    std::vector<TransferFuture> children;
+    bool submission_failed{false};
+
+    bool is_completed() override {
+        for (const auto& child : children) {
+            if (!child.isReady()) return false;
+        }
+        wait_for_completion();
+        return true;
+    }
+
+    void wait_for_completion() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (result_) return;
+        auto error =
+            submission_failed ? ErrorCode::INVALID_PARAMS : ErrorCode::OK;
+        for (auto& child : children) {
+            const auto child_error = child.get();
+            if (child_error != ErrorCode::OK) error = child_error;
+        }
+        result_ = error;
+    }
+
+    TransferStrategy get_strategy() const override {
+        return TransferStrategy::SPDK_NVMF;
+    }
+};
+
+}  // namespace
+
 std::optional<TransferFuture> TransferSubmitter::submitVSegment(
     const vsegment::VSegmentTransferPlan& plan,
     TransferRequest::OpCode op_code) {
     if (!plan || plan.requests.empty()) return std::nullopt;
+    const bool has_nof = std::any_of(
+        plan.requests.begin(), plan.requests.end(), [](const auto& request) {
+            return request.backend == vsegment::PSegmentBackend::NOF;
+        });
+    if (has_nof) {
+#ifdef USE_NOF
+        // No mixed backend plans: validate before starting any I/O.
+        if (std::any_of(plan.requests.begin(), plan.requests.end(),
+                        [](const auto& request) {
+                            return request.backend !=
+                                   vsegment::PSegmentBackend::NOF;
+                        })) {
+            LOG(ERROR) << "Mixed NoF/memory vsegment layout is unsupported";
+            return std::nullopt;
+        }
+        auto state = std::make_shared<VSegmentNoFOperationState>();
+        uint64_t bytes = 0;
+        for (const auto& request : plan.requests) {
+            const uint64_t end =
+                request.transfer.physical_offset + request.transfer.length;
+            if (end < request.transfer.physical_offset) {
+                state->submission_failed = true;
+                break;
+            }
+            AllocatedBuffer::Descriptor handle{};
+            handle.transport_endpoint_ = request.endpoint;
+            handle.buffer_address_ = request.transfer.physical_offset;
+            handle.size_ = end;
+            auto child = submitNofOperation(
+                handle,
+                reinterpret_cast<void*>(request.transfer.client_address),
+                request.transfer.length, op_code);
+            if (!child) {
+                state->submission_failed = true;
+                break;
+            }
+            state->children.push_back(std::move(*child));
+            bytes += request.transfer.length;
+        }
+        auto future = std::optional<TransferFuture>(TransferFuture(state));
+        if (future && !state->submission_failed) {
+            std::vector<Slice> metric_slices{{nullptr, bytes}};
+            updateTransferMetrics(metric_slices, op_code);
+        }
+        return future;
+#else
+        LOG(ERROR) << "NoF vsegment transfer requested while USE_NOF is "
+                      "disabled";
+        return std::nullopt;
+#endif
+    }
     std::vector<TransferRequest> requests;
     requests.reserve(plan.requests.size());
     uint64_t bytes = 0;

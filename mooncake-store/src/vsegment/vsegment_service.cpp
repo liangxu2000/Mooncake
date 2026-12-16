@@ -127,6 +127,7 @@ void VSegmentService::RefreshMetrics(bool force) {
         values.total_capacity_bytes += stats.capacity_bytes;
         values.formed_capacity_bytes += stats.logical_capacity_bytes;
         values.formed_free_bytes += stats.logical_free_bytes;
+        values.nof_logical_used_bytes += stats.nof_logical_used_bytes;
         values.allocated_bytes += allocated;
         values.reserved_bytes += stats.reserved_bytes;
         // Clamp per manager before summing so one Partition cannot mask

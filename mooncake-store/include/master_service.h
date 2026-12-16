@@ -266,6 +266,10 @@ class MasterService {
     // vsegments).
     std::vector<VSegmentLayoutEntry> BuildVSegmentLayoutTable(
         const std::vector<std::pair<std::string, std::string>>& vsegments);
+    // Resolves one vsegment member to its runtime location: registered memory
+    // segment first, then mounted NoF segment (descriptor io_alignment=4096).
+    std::optional<VSegmentLayoutMember> ResolveVSegmentLayoutMember(
+        const std::string& segment_id);
     // Attaches the runtime layout table for the vsegment replicas contained in
     // `response`. No-op when the response has no vsegment replica or when the
     // table cannot be resolved (best-effort; hard-C clients reject a

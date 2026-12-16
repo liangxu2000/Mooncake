@@ -1478,6 +1478,42 @@ void MasterService::SetVSegmentAutoPlanPolicy(
     vsegment_auto_plan_policy_ = policy;
 }
 
+std::optional<VSegmentLayoutMember> MasterService::ResolveVSegmentLayoutMember(
+    const std::string& segment_id) {
+    UUID id;
+    if (!StringToUuid(segment_id, id)) return std::nullopt;
+
+    // 注册内存段（原有路径）。
+    std::vector<std::string> endpoints;
+    std::vector<uint64_t> bases;
+    if (segment_manager_.GetSegmentLocations({id}, &endpoints, &bases)) {
+        VSegmentLayoutMember member;
+        member.segment_id = segment_id;
+        member.endpoint = std::move(endpoints.front());
+        member.base_address = bases.front();
+        return member;
+    }
+
+    // NoF 段：按已挂载的运行时记录解析 endpoint/base；对齐取 descriptor
+    // 上报的固定值 4096（NOF-246/247 决策，NoF 段不参与非对齐条带）。
+    std::vector<MountedNoFSegmentSnapshot> mounted_segments;
+    nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
+    for (const auto& snapshot : mounted_segments) {
+        if (snapshot.segment_id != id || snapshot.status != SegmentStatus::OK)
+            continue;
+        const auto& segment = snapshot.segment;
+        if (segment.te_endpoint.empty()) return std::nullopt;
+        VSegmentLayoutMember member;
+        member.segment_id = segment_id;
+        member.endpoint = segment.te_endpoint;
+        member.base_address = static_cast<uint64_t>(segment.base);
+        member.backend = vsegment::PSegmentBackend::NOF;
+        member.io_alignment = 4096;
+        return member;
+    }
+    return std::nullopt;
+}
+
 std::vector<VSegmentLayoutEntry> MasterService::BuildVSegmentLayoutTable(
     const std::vector<std::pair<std::string, std::string>>& vsegments) {
     std::vector<VSegmentLayoutEntry> result;
@@ -1504,25 +1540,6 @@ std::vector<VSegmentLayoutEntry> MasterService::BuildVSegmentLayoutTable(
             ErrorCode::OK) {
             continue;
         }
-        std::vector<UUID> member_ids;
-        member_ids.reserve(view.members.size());
-        bool ids_ok = true;
-        for (const auto& member : view.members) {
-            UUID id;
-            if (!StringToUuid(member.segment_id, id)) {
-                ids_ok = false;
-                break;
-            }
-            member_ids.push_back(id);
-        }
-        if (!ids_ok) continue;
-
-        std::vector<std::string> endpoints;
-        std::vector<uint64_t> bases;
-        if (!segment_manager_.GetSegmentLocations(member_ids, &endpoints,
-                                                  &bases)) {
-            continue;
-        }
         VSegmentLayoutEntry entry;
         entry.vsegment_id = view.vsegment_id;
         entry.partition_id = view.partition_id;
@@ -1531,11 +1548,14 @@ std::vector<VSegmentLayoutEntry> MasterService::BuildVSegmentLayoutTable(
         entry.mapping_algorithm = static_cast<uint32_t>(view.mapping_algorithm);
         entry.checksum = view.checksum;
         entry.members.reserve(view.members.size());
-        for (size_t i = 0; i < view.members.size(); ++i) {
-            entry.members.push_back(
-                {view.members[i].segment_id, view.members[i].base_offset,
-                 view.members[i].length, endpoints[i], bases[i]});
+        for (const auto& extent : view.members) {
+            auto member = ResolveVSegmentLayoutMember(extent.segment_id);
+            if (!member) break;
+            member->base_offset = extent.base_offset;
+            member->length = extent.length;
+            entry.members.push_back(std::move(*member));
         }
+        if (entry.members.size() != view.members.size()) continue;
         {
             std::lock_guard<std::mutex> lock(vsegment_layout_cache_mutex_);
             vsegment_layout_cache_[vsegment_id] = entry;
