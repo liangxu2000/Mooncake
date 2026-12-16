@@ -4119,6 +4119,78 @@ void MasterService::PublishSegmentOwnerForCvm(const Segment& segment) {
     }
 }
 
+void MasterService::PublishNoFSegmentOwnerForCvm(const NoFSegment& segment) {
+    if (!enable_ha_ || ha_backend_type_ != "etcd" || master_id_.empty() ||
+        cluster_id_.empty()) {
+        return;
+    }
+    const std::string seg_id = UuidToString(segment.id);
+    // host_id 从 NoF te_endpoint 的 "traddr:<ip>" 解析；解析失败回退 seg_id。
+    std::string host_id;
+    const std::string kTraddr = "traddr:";
+    auto pos = segment.te_endpoint.find(kTraddr);
+    if (pos != std::string::npos) {
+        pos += kTraddr.size();
+        auto end = segment.te_endpoint.find(' ', pos);
+        host_id = segment.te_endpoint.substr(
+            pos, end == std::string::npos ? std::string::npos : end - pos);
+    }
+
+    cvm::SegmentDescriptor desc;
+    desc.segment_id = seg_id;
+    desc.segment_name = segment.name;
+    desc.capacity = segment.size;
+    desc.te_endpoint = segment.te_endpoint;
+    desc.protocol = "nof";
+    desc.host_id = host_id;
+    desc.medium = "NoF";
+    // NOF-246：NoF 条带对齐由 io_alignment 约束，planner 取
+    // max(profile.io_alignment, segment.io_alignment)；上报支持非对齐 IO，
+    // 避免被 partition_quota_planner 的 supports_unaligned_io 过滤。
+    desc.io_alignment = 4096;
+    desc.supports_unaligned_io = true;
+    desc.failure_domain = host_id.empty() ? seg_id : host_id;
+    // 非 0 base 暂不支持（物理布局语义另开单），按 exclusive 空段从 0 开始。
+    desc.used_bytes = 0;
+    desc.vsegment_exclusive = cvm_segments_vsegment_exclusive_;
+
+    ErrorCode err =
+        cvm::EtcdViewStore::SaveSegmentDescriptor(cluster_id_, desc);
+    if (err != ErrorCode::OK) {
+        LOG(WARNING) << "PublishNoFSegmentOwnerForCvm SaveSegmentDescriptor "
+                        "failed: segment="
+                     << seg_id << " err=" << err;
+    }
+
+    cvm::MountEntry mount;
+    mount.segment_id = seg_id;
+    mount.mounted_at_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    if (cvm_lease_id_ != 0) {
+        err = cvm::EtcdViewStore::SaveMountEntryWithLease(
+            cluster_id_, master_id_, mount, cvm_lease_id_);
+    } else {
+        const std::string key =
+            cvm::SnapshotSegmentMountKey(cluster_id_, master_id_, seg_id);
+        std::string value;
+        cvm::EtcdViewStore::SerializeMountEntry(mount, value);
+        err =
+            EtcdHelper::Put(key.data(), key.size(), value.data(), value.size());
+    }
+    if (err != ErrorCode::OK) {
+        LOG(WARNING) << "PublishNoFSegmentOwnerForCvm SaveMountEntryWithLease "
+                        "failed: segment="
+                     << seg_id << " master=" << master_id_ << " err=" << err;
+    } else {
+        LOG(INFO) << "PublishNoFSegmentOwnerForCvm done: segment=" << seg_id
+                  << " master=" << master_id_ << " medium=" << desc.medium
+                  << " io_alignment=" << desc.io_alignment
+                  << " capacity=" << desc.capacity;
+    }
+}
+
 void MasterService::RemoveSegmentOwnerForCvm(const UUID& segment_id) {
     if (!enable_ha_ || ha_backend_type_ != "etcd" || master_id_.empty() ||
         cluster_id_.empty()) {
@@ -4762,6 +4834,7 @@ std::optional<std::string> MasterService::ResolveSlotOwnerMasterId(
 }
 #else
 void MasterService::PublishSegmentOwnerForCvm(const Segment&) {}
+void MasterService::PublishNoFSegmentOwnerForCvm(const NoFSegment&) {}
 void MasterService::RemoveSegmentOwnerForCvm(const UUID&) {}
 void MasterService::EvictStaleGenerationForHost(const Segment&, const UUID&) {}
 void MasterService::EnqueueStaleGenerationEvict(const Segment&, const UUID&) {}
@@ -5224,20 +5297,25 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
-    ScopedNoFSegmentAccess nof_segment_access =
-        nof_segment_manager_.getNoFSegmentAccess();
-
     LOG(INFO) << "NoF segment mount: "
               << "client_id=" << client_id
               << ", action=mount_segment, segment_name=" << segment.name;
 
-    auto err = nof_segment_access.MountSegment(segment, client_id);
-    if (err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
-        // Return OK because this is an idempotent operation
-        return {};
-    } else if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
+    {
+        ScopedNoFSegmentAccess nof_segment_access =
+            nof_segment_manager_.getNoFSegmentAccess();
+        auto err = nof_segment_access.MountSegment(segment, client_id);
+        if (err != ErrorCode::OK &&
+            err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
+            return tl::make_unexpected(err);
+        }
+        // SEGMENT_ALREADY_EXISTS 按幂等成功；继续发布描述符，覆盖降级期间
+        // 可能缺失的 etcd 记录。
     }
+    PublishNoFSegmentOwnerForCvm(segment);
+    InvalidateVSegmentLayoutCache();
+    NoteVSegmentMountActivity();
+    MaybeRetryVSegmentAutoPlan("nof_mount");
     return {};
 #endif
 }
@@ -5670,12 +5748,20 @@ auto MasterService::ReMountNoFSegment(const std::vector<NoFSegment>& segments,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
-    ScopedNoFSegmentAccess nof_segment_access =
-        nof_segment_manager_.getNoFSegmentAccess();
-    ErrorCode err = nof_segment_access.ReMountSegment(segments, client_id);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
+    {
+        ScopedNoFSegmentAccess nof_segment_access =
+            nof_segment_manager_.getNoFSegmentAccess();
+        ErrorCode err = nof_segment_access.ReMountSegment(segments, client_id);
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
     }
+    for (const auto& segment : segments) {
+        PublishNoFSegmentOwnerForCvm(segment);
+    }
+    InvalidateVSegmentLayoutCache();
+    NoteVSegmentMountActivity();
+    MaybeRetryVSegmentAutoPlan("nof_remount");
     return {};
 #endif
 }
@@ -7189,6 +7275,8 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
         std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
         nof_heartbeat_states_.erase(segment_id);
     }
+    RemoveSegmentOwnerForCvm(segment_id);
+    InvalidateVSegmentLayoutCache();
     return {};
 #endif
 }
@@ -15891,6 +15979,8 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
         std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
         nof_heartbeat_states_.erase(snapshot.segment_id);
     }
+    RemoveSegmentOwnerForCvm(snapshot.segment_id);
+    InvalidateVSegmentLayoutCache();
     MasterMetricManager::instance()
         .inc_nof_segments_unmounted_by_heartbeat_total();
     LOG(INFO) << "segment_id=" << snapshot.segment_id

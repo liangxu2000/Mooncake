@@ -2728,6 +2728,9 @@ class MasterService {
     // <seg_id> 同步到 etcd，CvmHttpServer 据此聚合出 segment 视图。仅在 etcd
     // HA backend 下生效，其余场景为空操作。
     void PublishSegmentOwnerForCvm(const Segment& segment);
+    // NoF 段挂载后发布中立描述符 + 挂载记录（medium="NoF"），使 planner 能发现
+    // 并生成 NoF profile/quota（NOF-246 结论 A）。
+    void PublishNoFSegmentOwnerForCvm(const NoFSegment& segment);
     void RemoveSegmentOwnerForCvm(const UUID& segment_id);
     // 方案一 A（代际替换）：worker 每次进程启动都以新 client_id 重挂段。
     // stale_evict_thread_ drain 时调用本方法（MountSegment 尾部经
