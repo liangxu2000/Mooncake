@@ -5301,10 +5301,44 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
               << "client_id=" << client_id
               << ", action=mount_segment, segment_name=" << segment.name;
 
+    // NoF 段运行态不持久化（NOF-245 观察 O1），master 重启后需重新
+    // nof_register；而 nof_register 每次生成新的随机 UUID。若直接沿用新
+    // id，重启前发布的 descriptor 会变成孤儿（同 endpoint 多份 descriptor），
+    // 且已有 quota 快照仍引用旧 id。这里在挂载前按 te_endpoint（NoF 段在
+    // master 上的唯一身份）复用 etcd 中已有 descriptor 的 segment_id，使重复
+    // 注册幂等：descriptor/mount entry 原地覆盖，quota 引用的 id 继续有效。
+    NoFSegment effective_segment = segment;
+#ifdef STORE_USE_ETCD
+    if (enable_ha_ && ha_backend_type_ == "etcd" && !cluster_id_.empty()) {
+        std::vector<cvm::SegmentDescriptor> descriptors;
+        ViewVersionId version = 0;
+        if (cvm::EtcdViewStore::LoadAllSegmentDescriptors(
+                cluster_id_, descriptors, version) == ErrorCode::OK) {
+            for (const auto& desc : descriptors) {
+                if (desc.protocol != "nof" ||
+                    desc.te_endpoint != segment.te_endpoint) {
+                    continue;
+                }
+                UUID existing_id;
+                if (StringToUuid(desc.segment_id, existing_id)) {
+                    if (existing_id != effective_segment.id) {
+                        LOG(INFO) << "MountNoFSegment reuse existing descriptor "
+                                     "id: endpoint="
+                                  << segment.te_endpoint << " requested="
+                                  << UuidToString(segment.id)
+                                  << " existing=" << desc.segment_id;
+                        effective_segment.id = existing_id;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+#endif
     {
         ScopedNoFSegmentAccess nof_segment_access =
             nof_segment_manager_.getNoFSegmentAccess();
-        auto err = nof_segment_access.MountSegment(segment, client_id);
+        auto err = nof_segment_access.MountSegment(effective_segment, client_id);
         if (err != ErrorCode::OK &&
             err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
             return tl::make_unexpected(err);
@@ -5312,7 +5346,7 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
         // SEGMENT_ALREADY_EXISTS 按幂等成功；继续发布描述符，覆盖降级期间
         // 可能缺失的 etcd 记录。
     }
-    PublishNoFSegmentOwnerForCvm(segment);
+    PublishNoFSegmentOwnerForCvm(effective_segment);
     InvalidateVSegmentLayoutCache();
     NoteVSegmentMountActivity();
     MaybeRetryVSegmentAutoPlan("nof_mount");
