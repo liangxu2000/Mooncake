@@ -1608,6 +1608,7 @@ MasterService::TryVSegmentPutStart(const UUID& client_id,
         replicas.emplace_back(reservation.replica, ReplicaStatus::PROCESSING);
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> inserted =
         tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+    bool existing_incomplete = false;
     {
         MetadataAccessorRW accessor(this, ObjectIdentity{*normalized, key},
                                     MetadataAccessorRW::CreateKey{});
@@ -1623,6 +1624,11 @@ MasterService::TryVSegmentPutStart(const UUID& client_id,
             } else {
                 inserted = tl::make_unexpected(grown.error());
             }
+        } else {
+            const auto& existing = accessor.Get();
+            existing_incomplete =
+                !(existing.HasReplica(&Replica::fn_is_completed) &&
+                  existing.AllReplicas(&Replica::fn_is_completed));
         }
     }
     if (!inserted) {
@@ -1635,6 +1641,16 @@ MasterService::TryVSegmentPutStart(const UUID& client_id,
             if (error != ErrorCode::OK)
                 LOG(ERROR) << "VSegment reservation rollback failed: "
                            << toString(error);
+        }
+        if (existing_incomplete) {
+            // A processing object is not a completed put: a retry must not
+            // be reported as success, or it would be lost on replay.
+            LOG(INFO) << "key=" << key << ", info=object_processing";
+            return tl::make_unexpected(
+                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
+        if (inserted.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
+            LOG(INFO) << "key=" << key << ", info=object_already_exists";
         }
         return tl::make_unexpected(inserted.error());
     }
@@ -2225,12 +2241,28 @@ ErrorCode MasterService::RunVSegmentOwnershipReconcile(
             // The release hook stages state and ACK detaches it. Removing
             // here would lose the manager before the release hook can
             // export it.
+            const uint16_t slot_index =
+                static_cast<uint16_t>(std::stoul(partition_id));
+            // Use expected ownership, not ready ownership: after a restart
+            // the slot is expected-owned but not ready until its
+            // metadata/vsegment state is installed. Using OwnsSlot() here
+            // would create a recovery cycle (ready requires reconcile,
+            // reconcile requires ready).
+            const bool owns_slot =
+                acquiring == partition_id ||
+                CheckSlotServiceability(slot_index) !=
+                    ErrorCode::SLOT_NOT_OWNED;
+            if (route.owner_submaster_id.empty() && owns_slot) {
+                // Recovery: an empty route owner cannot be reconciled as
+                // local; claim the slot this master owns so the partition is
+                // activated instead of being left foreign forever.
+                route.owner_submaster_id = master_id_;
+            }
             if (route.owner_submaster_id != master_id_) {
                 ++vseg_stats[2];
                 return;
             }
-            if (acquiring != partition_id &&
-                !OwnsSlot(static_cast<uint16_t>(std::stoul(partition_id)))) {
+            if (!owns_slot) {
                 ++vseg_stats[2];
                 return;
             }
@@ -10145,12 +10177,23 @@ auto MasterService::CleanupStaleBeforeWrite(const char* why,
     if (cleanup_plan.removed_ids.empty()) {
         return {};
     }
+    // Classify before persistence marks the stale replicas removed: only a
+    // fully completed object may report OBJECT_ALREADY_EXISTS below.
+    const bool all_completed_before_cleanup =
+        metadata.HasReplica(&Replica::fn_is_completed) &&
+        metadata.AllReplicas(&Replica::fn_is_completed);
     auto persist_result = PersistStaleHandleCleanupForHA(
         why, tenant_id, key, metadata, cleanup_plan);
     if (!persist_result) {
         return tl::make_unexpected(persist_result.error());
     }
     if (enable_oplog_) {
+        if (!all_completed_before_cleanup) {
+            LOG(INFO) << "key=" << key << ", info=object_processing";
+            return tl::make_unexpected(
+                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
+        LOG(INFO) << "key=" << key << ", info=object_already_exists";
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
     if (CleanupStaleHandles(key, tenant_id, accessor.Get(),
@@ -10284,15 +10327,30 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
-            if (metadata.HasReplica(&Replica::fn_is_completed) ||
+            const bool any_completed =
+                metadata.HasReplica(&Replica::fn_is_completed);
+            const bool all_completed =
+                any_completed &&
+                metadata.AllReplicas(&Replica::fn_is_completed);
+            if (!all_completed &&
                 metadata.put_start_time + put_start_discard_timeout_sec_ >=
                     now) {
+                // An in-flight or failed-PutEnd object is not a completed
+                // put. Reporting OBJECT_ALREADY_EXISTS here would let the
+                // client treat the retry as success and lose the object on
+                // replay.
+                LOG(INFO) << "key=" << key << ", info=object_processing";
+                return tl::make_unexpected(
+                    ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+            }
+            if (any_completed) {
                 // A put of what the store already holds is a read of it: the
                 // writer just showed the object is still wanted.
                 if (HasReadableReplica(metadata)) {
                     metadata.GrantReadLease(
                         std::chrono::milliseconds(default_kv_lease_ttl_));
                 }
+                LOG(INFO) << "key=" << key << ", info=object_already_exists";
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
             if (enable_oplog_ && ordered_oplog_writer_) {
@@ -10546,16 +10604,9 @@ auto MasterService::PutEndInternal(const UUID& client_id,
         }
     }
 
-    // If the object is completed, remove it from the processing set.
-    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
-        accessor.InProcessing()) {
-        accessor.EraseFromProcessing();
-    }
-
     SyncCacheTotalAccounting(metadata);
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
-    PublishKvStored(key, metadata, object_id.tenant_id);
 
     // TODO(P99-diag): Temporarily disable PutEnd IO-pattern recording. The
     // synchronous feedback path runs every 64 accesses and was observed to
@@ -10598,9 +10649,25 @@ auto MasterService::PutEndInternal(const UUID& client_id,
             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
         pt_object_oplog.End(result ? 0 : -1);
         if (!result) {
+            // Never report success when the durable PUT_END was not queued:
+            // revert the completion and keep the key in the processing set so
+            // the client's retry can finish it instead of leaving a phantom
+            // object that disappears after replay.
+            metadata.VisitReplicas(
+                is_target_replica, [](Replica& replica) {
+                    if (replica.is_completed()) replica.mark_processing();
+                });
             LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
                          << ", err=" << static_cast<int>(result.error());
+            pt_shard_lock_hold.End(-1);
+            return tl::make_unexpected(result.error());
         }
+    }
+    PublishKvStored(key, metadata, object_id.tenant_id);
+    // If the object is completed, remove it from the processing set.
+    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
+        accessor.InProcessing()) {
+        accessor.EraseFromProcessing();
     }
     if (advanced_primary_write) {
         import_write->Accept();
