@@ -2104,14 +2104,6 @@ class MasterService {
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
-    // One failed-Put NoF eviction trigger owns one burst target: OpLog
-    // backpressure may split the burst across cycles, and the remaining target
-    // must persist so a retry cannot re-apply the ratio to the shrinking pool.
-    std::mutex nof_eviction_burst_mutex_;
-    uint64_t nof_eviction_burst_target_bytes_{0};
-    uint64_t nof_eviction_burst_lower_bytes_{0};
-    uint64_t nof_eviction_burst_freed_bytes_{0};
-    uint64_t nof_eviction_burst_used_bytes_{0};
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
     // policy, the reclaimer the HA and offload settings call for, and the
@@ -2119,6 +2111,11 @@ class MasterService {
     // starts.
     struct MemoryEviction;
     std::unique_ptr<MemoryEviction> memory_eviction_;
+    // NoF-media eviction, built in the same style as MemoryEviction: policy,
+    // reclaimers, observers and a NoF-specific runner (pure vsegment objects
+    // are not filed by LeaseEvictionIndex, so the runner scans namespaces).
+    struct NoFEviction;
+    std::unique_ptr<NoFEviction> nof_eviction_;
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
