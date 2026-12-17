@@ -512,6 +512,347 @@ struct MasterService::MemoryEviction {
     eviction::Evictor evictor;
 };
 
+// NoF-media eviction, built in the same shape as MemoryEviction above:
+// policy, reclaimers, observers and a runner. Pure NoF vsegment objects are
+// not filed by LeaseEvictionIndex (it only files memory replicas), so the
+// runner keeps a NoF-specific bounded namespace scan that covers pure
+// vsegment objects while preserving the 1113 eviction semantics (hard-pin and
+// lease enforced by the runner, soft-pin two-pass fallback, durable OpLog
+// reclamation, logical range release and structured observation).
+struct MasterService::NoFEviction {
+    struct Settings {
+        bool through_oplog = false;
+        bool allow_evict_soft_pinned = false;
+    };
+
+    struct RunStats {
+        long scanned_objects{0};
+        long evictable_base{0};
+        size_t candidates{0};
+        uint64_t used_bytes{0};
+        uint64_t burst_target_bytes{0};
+        uint64_t burst_lower_bytes{0};
+        uint64_t burst_freed_bytes{0};
+        uint64_t burst_remaining_bytes{0};
+        bool stop_cycle{false};
+        uint64_t elapsed_us{0};
+    };
+
+    static bool InPlan(const eviction::Plan& plan, const Replica& replica) {
+        return std::find(plan.release.begin(), plan.release.end(),
+                         replica.id()) != plan.release.end();
+    }
+
+    bool IsNoFVSegmentCached(const Replica& replica) const {
+        if (!service_.vsegment_service_ || !replica.is_vsegment_replica()) {
+            return false;
+        }
+        const auto& descriptor = replica.get_vsegment_descriptor();
+        const std::string cache_key =
+            descriptor.partition_id + "/" + descriptor.vsegment_id;
+        auto found = vsegment_cache_.find(cache_key);
+        if (found != vsegment_cache_.end()) return found->second;
+        const bool result = service_.vsegment_service_->IsNoFVSegment(
+            descriptor.partition_id, descriptor.vsegment_id);
+        vsegment_cache_.emplace(cache_key, result);
+        return result;
+    }
+
+    bool IsEvictableNoFMedia(const Replica& replica) const {
+        return (replica.is_nof_replica() || IsNoFVSegmentCached(replica)) &&
+               replica.is_completed() && replica.get_refcnt() == 0 &&
+               service_.IsReplicaReadable(replica);
+    }
+
+    bool HasEvictableNoF(const ObjectMetadata& metadata) const {
+        for (const auto& replica : metadata.GetAllReplicas()) {
+            if (IsEvictableNoFMedia(replica)) return true;
+        }
+        return false;
+    }
+
+    // Only NoF-medium replicas (classic NoF + NoF-medium vsegment) may be
+    // taken; DRAM memory and memory-medium vsegment are left to memory
+    // eviction. Hard-pin and lease are enforced by Runner, as the Evictor
+    // does for memory eviction.
+    class Policy final : public eviction::EvictionPolicy {
+       public:
+        Policy(const NoFEviction& owner, bool allow_soft_pinned)
+            : owner_(owner), allow_soft_pinned_(allow_soft_pinned) {}
+
+        tl::expected<eviction::Plan, eviction::SkipReason> Decide(
+            const eviction::Candidate& candidate) const override {
+            const MasterService& service = owner_.service_;
+            if (candidate.metadata.IsGrouped() &&
+                service.weight_manager_.IsManagedGroup(
+                    candidate.metadata.group_id)) {
+                return tl::make_unexpected(
+                    eviction::SkipReason::kExternalEvict);
+            }
+            if (service.IsSoftPinActive(candidate.metadata, candidate.now)) {
+                if (!allow_soft_pinned_) {
+                    return tl::make_unexpected(
+                        eviction::SkipReason::kSoftPinned);
+                }
+                if (!candidate.fallback) {
+                    return tl::make_unexpected(eviction::SkipReason::kDeferred);
+                }
+            }
+            eviction::Plan plan;
+            for (const Replica& replica :
+                 candidate.metadata.GetAllReplicas()) {
+                if (owner_.IsEvictableNoFMedia(replica)) {
+                    plan.release.push_back(replica.id());
+                }
+            }
+            if (plan.release.empty()) {
+                return tl::make_unexpected(
+                    eviction::SkipReason::kNothingToRelease);
+            }
+            return plan;
+        }
+
+       private:
+        const NoFEviction& owner_;
+        const bool allow_soft_pinned_;
+    };
+
+    // Takes the replicas off the object on the spot. PopReplicasWithCache-
+    // TotalAccounting releases vsegment logical ranges via
+    // ReleaseVSegmentReplicaState -> ReleaseObject.
+    class ImmediateNoFReclaimer final : public eviction::Reclaimer {
+       public:
+        explicit ImmediateNoFReclaimer(MasterService& service)
+            : service_(service) {}
+
+        tl::expected<eviction::Effect, ErrorCode> Apply(
+            metadata::Namespace&, const route::WriteGuard& hold,
+            const eviction::Plan& plan, const eviction::Report&) override {
+            ObjectMetadata& metadata = hold.metadata();
+            eviction::Effect effect;
+            effect.detached = service_.PopReplicasWithCacheTotalAccounting(
+                metadata, [&plan](const Replica& replica) {
+                    return NoFEviction::InPlan(plan, replica);
+                });
+            std::vector<ReplicaID> released_ids;
+            released_ids.reserve(effect.detached.size());
+            for (const auto& replica : effect.detached) {
+                released_ids.push_back(replica.id());
+            }
+            service_.dynamic_replication_.RecordReplicaRemoval(metadata,
+                                                               released_ids);
+            effect.released_bytes =
+                metadata.TotalLength() * effect.detached.size();
+            effect.needs_teardown = !metadata.IsValid();
+            effect.outcome = effect.needs_teardown
+                                 ? eviction::Outcome::kDropped
+                                 : eviction::Outcome::kDemoted;
+            return effect;
+        }
+
+        void TearDown(metadata::Namespace& ns,
+                      const route::WriteGuard& hold) override {
+            service_.EraseMetadata(ns, hold, EraseMode::kFull);
+        }
+
+       private:
+        MasterService& service_;
+    };
+
+    // HA strong consistency: records the object as it will be once the
+    // replicas are gone and marks them removed; they are freed once the
+    // record is durable, which also tears down an object left with nothing.
+    class OpLogNoFReclaimer final : public eviction::Reclaimer {
+       public:
+        explicit OpLogNoFReclaimer(MasterService& service)
+            : service_(service) {}
+
+        tl::expected<eviction::Effect, ErrorCode> Apply(
+            metadata::Namespace& ns, const route::WriteGuard& hold,
+            const eviction::Plan& plan, const eviction::Report&) override {
+            ObjectMetadata& metadata = hold.metadata();
+            const std::string& key = hold.key();
+            const auto in_plan = [&plan](const Replica& replica) {
+                return NoFEviction::InPlan(plan, replica);
+            };
+            auto remaining =
+                service_.BuildRemainingReplicaDescriptors(metadata, in_plan);
+
+            auto reservation = service_.ReserveBatchOpLogSlot();
+            if (!reservation) {
+                LOG(WARNING)
+                    << "NoFBatchEvict: OpLog reservation failed for key=" << key
+                    << ", err=" << static_cast<int>(reservation.error())
+                    << ", stopping eviction cycle";
+                return tl::make_unexpected(reservation.error());
+            }
+            std::vector<ReplicaID> removed_ids;
+            metadata.VisitReplicas(in_plan, [&removed_ids](Replica& replica) {
+                removed_ids.push_back(replica.id());
+                replica.mark_removed();
+            });
+            auto persisted = service_.AppendReservedOpLogWithDurableFinalize(
+                std::move(reservation.value()),
+                remaining.empty() ? OpType::REMOVE : OpType::PUT_END,
+                ns.id().value(), key,
+                remaining.empty()
+                    ? std::string{}
+                    : service_.SerializeMetadataForOpLogFromReplicaDescriptors(
+                          metadata, remaining),
+                [this, removed_ids](const OpLogEntry& durable_entry) {
+                    service_.FinalizeRemovedReplicasAfterDurable(durable_entry,
+                                                                 removed_ids);
+                });
+            if (!persisted) {
+                for (const auto& id : removed_ids) {
+                    if (auto* replica = metadata.GetReplicaByID(id);
+                        replica != nullptr) {
+                        replica->cancel_remove();
+                    }
+                }
+                LOG(WARNING)
+                    << "NoFBatchEvict: OpLog persist failed for key=" << key
+                    << ", err=" << static_cast<int>(persisted.error())
+                    << ", skipping eviction";
+                return tl::make_unexpected(persisted.error());
+            }
+            eviction::Effect effect;
+            effect.released_bytes = metadata.TotalLength() * removed_ids.size();
+            effect.outcome = remaining.empty() ? eviction::Outcome::kDropped
+                                               : eviction::Outcome::kDemoted;
+            return effect;
+        }
+
+        void TearDown(metadata::Namespace& ns,
+                      const route::WriteGuard& hold) override {
+            service_.EraseMetadata(ns, hold, EraseMode::kFull);
+        }
+
+       private:
+        MasterService& service_;
+    };
+
+    class KvEventObserver final : public eviction::EvictionObserver {
+       public:
+        explicit KvEventObserver(MasterService& service) : service_(service) {}
+
+        void OnApplied(const eviction::ObjectView& view,
+                       const eviction::Effect& effect) override {
+            if (effect.released_bytes > 0) {
+                service_.PublishKvRemovedAfterEvict(
+                    view.key, 1, "disk", view.metadata, view.tenant_id);
+            }
+        }
+
+       private:
+        MasterService& service_;
+    };
+
+    class MetricsObserver final : public eviction::EvictionObserver {
+       public:
+        void OnRunEnd(const eviction::Scope&,
+                      const eviction::Report& report) override {
+            auto& metrics = MasterMetricManager::instance();
+            if (report.evicted_objects > 0) {
+                const auto objects =
+                    static_cast<int64_t>(report.evicted_objects);
+                const auto bytes = static_cast<int64_t>(report.released_bytes);
+                metrics.inc_eviction_success(objects, bytes);
+                metrics.inc_nof_eviction_success(objects, bytes);
+            } else {
+                metrics.inc_eviction_fail();
+                metrics.inc_nof_eviction_fail();
+            }
+        }
+    };
+
+    class LogObserver final : public eviction::EvictionObserver {
+       public:
+        explicit LogObserver(const NoFEviction& owner) : owner_(owner) {}
+
+        void OnRunEnd(const eviction::Scope&,
+                      const eviction::Report& report) override {
+            const RunStats& stats = owner_.last_stats_;
+            VLOG(1) << "action=evict_nof_media"
+                    << ", evicted_count=" << report.evicted_objects
+                    << ", total_freed_size=" << report.released_bytes
+                    << ", scanned_objects=" << stats.scanned_objects
+                    << ", evictable_base=" << stats.evictable_base
+                    << ", candidates=" << stats.candidates
+                    << ", used_bytes=" << stats.used_bytes
+                    << ", burst_target_bytes=" << stats.burst_target_bytes
+                    << ", burst_lower_bytes=" << stats.burst_lower_bytes
+                    << ", burst_freed_bytes=" << stats.burst_freed_bytes
+                    << ", remaining_bytes=" << stats.burst_remaining_bytes
+                    << ", stop_cycle=" << (stats.stop_cycle ? 1 : 0)
+                    << ", elapsed_us=" << stats.elapsed_us;
+        }
+
+       private:
+        const NoFEviction& owner_;
+    };
+
+    struct NoFCandidate {
+        TenantId tenant_id;
+        route::ObjectRef object;
+        std::string key;
+        eviction::Clock::time_point lease_timeout;
+    };
+
+    class Runner {
+       public:
+        explicit Runner(NoFEviction& owner) : owner_(owner) {}
+        eviction::Report Run(double target, double lower) {
+            return owner_.Run(target, lower);
+        }
+
+       private:
+        NoFEviction& owner_;
+    };
+
+    eviction::Report Run(double target, double lower);
+
+    NoFEviction(MasterService& service, const Settings& settings)
+        : service_(service),
+          policy(*this, settings.allow_evict_soft_pinned),
+          immediate(service),
+          oplog(service),
+          kv_events(service),
+          metrics(),
+          log(*this),
+          reclaimer(settings.through_oplog
+                        ? static_cast<eviction::Reclaimer&>(oplog)
+                        : static_cast<eviction::Reclaimer&>(immediate)),
+          observers(Observers(settings)),
+          runner(*this) {}
+
+    std::vector<eviction::EvictionObserver*> Observers(const Settings& settings) {
+        std::vector<eviction::EvictionObserver*> list{&metrics, &log};
+        if (!settings.through_oplog) {
+            list.push_back(&kv_events);
+        }
+        return list;
+    }
+
+    MasterService& service_;
+    Policy policy;
+    ImmediateNoFReclaimer immediate;
+    OpLogNoFReclaimer oplog;
+    KvEventObserver kv_events;
+    MetricsObserver metrics;
+    LogObserver log;
+    eviction::Reclaimer& reclaimer;
+    const std::vector<eviction::EvictionObserver*> observers;
+    mutable std::unordered_map<std::string, bool> vsegment_cache_;
+    std::mutex burst_mutex_;
+    uint64_t burst_target_bytes_{0};
+    uint64_t burst_lower_bytes_{0};
+    uint64_t burst_freed_bytes_{0};
+    uint64_t burst_used_bytes_{0};
+    RunStats last_stats_;
+    Runner runner;
+};
+
 // KVCS reuses the common replica evictor above. Provider deletion and the DFS
 // metadata mutation run under the same key lock, so a concurrent Put/Upsert
 // cannot publish a replacement between them. A failed delete leaves metadata
@@ -785,6 +1126,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .offload = {.cap = static_cast<long>(offloading_queue_limit_ *
                                                  config.offload_cap_ratio),
                         .force_evict = config.offload_force_evict}});
+    nof_eviction_ = std::make_unique<NoFEviction>(
+        *this, NoFEviction::Settings{
+                   .through_oplog = enable_oplog_,
+                   .allow_evict_soft_pinned =
+                       allow_evict_soft_pinned_objects_});
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
@@ -9246,9 +9592,14 @@ bool MasterService::HasReadableReplica(const ObjectMetadata& metadata) const {
 }
 
 bool MasterService::IsEvictableMemoryReplica(const Replica& replica) const {
-    // A VSegment extent is memory too: it is charged as memory cache and is
-    // released with the replica (PopReplicasWithCacheTotalAccounting), so
-    // eviction can reclaim it.
+    // A memory-medium VSegment extent is memory too: it is charged as memory
+    // cache and is released with the replica
+    // (PopReplicasWithCacheTotalAccounting), so eviction can reclaim it.
+    // NoF-medium vsegments belong to the NoF pool and are reclaimed by
+    // NoFBatchEvict, so keep the two media disjoint.
+    if (replica.is_vsegment_replica() && IsNoFVSegmentReplica(replica)) {
+        return false;
+    }
     return (replica.is_memory_replica() || replica.is_vsegment_replica()) &&
            IsReplicaReadable(replica) && replica.get_refcnt() == 0;
 }
@@ -15795,16 +16146,8 @@ void MasterService::BatchEvict(double evict_ratio_target,
 
     }
 
-uint64_t MasterService::CurrentNoFUsedBytesForEviction() {
-    const auto usage = nof_segment_manager_.GetUsage();
-    // The physical NoF allocation tracker does not include NoF-medium
-    // vsegment logical usage; add it so vsegment pools size bursts correctly.
-    return usage.used_bytes +
-           vsegment::VSegmentMetrics::Instance().nof_logical_used_bytes();
-}
-
-void MasterService::NoFBatchEvict(double evict_ratio_target,
-                                  double evict_ratio_lowerbound) {
+eviction::Report MasterService::NoFEviction::Run(double evict_ratio_target,
+                                                 double evict_ratio_lowerbound) {
     SpDiag::PerfPoint pt_nof_evict(PerfKey::MASTER_BG_NOF_BATCH_EVICT,
                                    SpDiag::PerfLevel::KEY_MODULE);
     pt_nof_evict.Start();
@@ -15816,135 +16159,88 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         evict_ratio_lowerbound = evict_ratio_target;
     }
 
-    // A single failed-Put trigger owns one burst target: a ratio of the
-    // global NoF used bytes. OpLog backpressure may split the burst across
-    // many batches; the remaining target must persist so a retry cannot
-    // re-apply the ratio to the shrinking pool and drain it.
     const bool triggered =
-        need_nof_eviction_.load(std::memory_order_relaxed);
-    std::lock_guard<std::mutex> burst_lock(nof_eviction_burst_mutex_);
-    if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
-    const uint64_t nof_used_bytes = CurrentNoFUsedBytesForEviction();
+        service_.need_nof_eviction_.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> burst_lock(burst_mutex_);
+    if (service_.vsegment_service_) {
+        service_.vsegment_service_->RefreshMetrics(true);
+    }
+    vsegment_cache_.clear();
+    const uint64_t nof_used_bytes =
+        service_.CurrentNoFUsedBytesForEviction();
     auto reset_burst = [this]() {
-        nof_eviction_burst_target_bytes_ = 0;
-        nof_eviction_burst_lower_bytes_ = 0;
-        nof_eviction_burst_freed_bytes_ = 0;
-        nof_eviction_burst_used_bytes_ = 0;
+        burst_target_bytes_ = 0;
+        burst_lower_bytes_ = 0;
+        burst_freed_bytes_ = 0;
+        burst_used_bytes_ = 0;
     };
-    if (nof_eviction_burst_target_bytes_ == 0 ||
-        nof_eviction_burst_freed_bytes_ >=
-            nof_eviction_burst_target_bytes_) {
+    if (burst_target_bytes_ == 0 || burst_freed_bytes_ >= burst_target_bytes_) {
         reset_burst();
         if (nof_used_bytes > 0) {
-            nof_eviction_burst_used_bytes_ = nof_used_bytes;
-            nof_eviction_burst_target_bytes_ = static_cast<uint64_t>(
+            burst_used_bytes_ = nof_used_bytes;
+            burst_target_bytes_ = static_cast<uint64_t>(
                 std::ceil(nof_used_bytes * evict_ratio_target));
-            nof_eviction_burst_lower_bytes_ = static_cast<uint64_t>(
+            burst_lower_bytes_ = static_cast<uint64_t>(
                 std::ceil(nof_used_bytes * evict_ratio_lowerbound));
-            if (nof_eviction_burst_target_bytes_ == 0) {
-                nof_eviction_burst_target_bytes_ = 1;
-            }
+            if (burst_target_bytes_ == 0) burst_target_bytes_ = 1;
         }
     }
-    const bool byte_budget_mode = nof_eviction_burst_target_bytes_ != 0;
+    const bool byte_budget_mode = burst_target_bytes_ != 0;
     const uint64_t burst_remaining_bytes =
         byte_budget_mode
-            ? (nof_eviction_burst_freed_bytes_ >=
-                       nof_eviction_burst_target_bytes_
+            ? (burst_freed_bytes_ >= burst_target_bytes_
                    ? 0
-                   : nof_eviction_burst_target_bytes_ -
-                         nof_eviction_burst_freed_bytes_)
+                   : burst_target_bytes_ - burst_freed_bytes_)
             : 0;
 
     const auto started_at = std::chrono::steady_clock::now();
-    auto now = std::chrono::system_clock::now();
+    auto now = eviction::Clock::now();
     long evicted_count = 0;
     long evictable_base = 0;
     long scanned_objects = 0;
     uint64_t total_freed_size = 0;
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    eviction::Report report;
+    std::shared_lock<std::shared_mutex> shared_lock(
+        service_.master_state_mutex_);
 
-    // Per-cycle cache: vsegment_id -> whether its profile is NoF. A vsegment's
-    // profile is immutable for its lifetime, so one lookup per vsegment per
-    // cycle is enough.
-    std::unordered_map<std::string, bool> nof_vsegment_cache;
-    auto is_nof_vsegment_replica = [this, &nof_vsegment_cache](
-                                       const Replica& replica) {
-        if (!vsegment_service_ || !replica.is_vsegment_replica()) return false;
-        const auto& descriptor = replica.get_vsegment_descriptor();
-        const std::string cache_key =
-            descriptor.partition_id + "/" + descriptor.vsegment_id;
-        auto [it, inserted] = nof_vsegment_cache.try_emplace(cache_key, false);
-        if (inserted) {
-            it->second = vsegment_service_->IsNoFVSegment(
-                descriptor.partition_id, descriptor.vsegment_id);
-        }
-        return it->second;
-    };
-    auto is_evictable_nof_media = [&](const Replica& replica) {
-        // Align with memory vsegment policy (IsEvictableMemoryReplica): a
-        // replica must be completed, unheld and readable before eviction.
-        // For vsegment replicas IsReplicaReadable returns true because they
-        // carry no client endpoint; for classic NoF replicas it filters
-        // invalid handles/endpoints.
-        return (replica.is_nof_replica() || is_nof_vsegment_replica(replica)) &&
-               replica.is_completed() && replica.get_refcnt() == 0 &&
-               IsReplicaReadable(replica);
-    };
-    auto has_evictable_nof = [&](const ObjectMetadata& metadata) {
-        for (const auto& replica : metadata.GetAllReplicas()) {
-            if (is_evictable_nof_media(replica)) return true;
-        }
-        return false;
-    };
-
-    struct NoFCandidate {
-        TenantId tenant_id;
-        route::ObjectRef object;
-        std::string key;
-        std::chrono::system_clock::time_point lease_timeout;
-    };
-    auto older_first = [](const NoFCandidate& lhs, const NoFCandidate& rhs) {
-        return lhs.lease_timeout < rhs.lease_timeout;
-    };
-
-    // Phase 1: collect a bounded candidate window. Victims can be ordered by
-    // lease age while still stopping early when candidates are plentiful.
     constexpr size_t kNoFCandidateCap = 1024;
     std::vector<NoFCandidate> no_soft_candidates;
     std::vector<NoFCandidate> soft_candidates;
     bool window_full = false;
-    VisitNamespaces([&](const TenantId& tenant_id, metadata::Namespace& ns) {
-        if (window_full) return;
-        DiscardExpiredProcessingReplicas(ns, now);
-        for (auto object : ns.objects.ReadCursor()) {
-            ++scanned_objects;
-            const auto& metadata = object.metadata();
-            // Match memory BatchEvict: hard-pinned objects are not part of the
-            // evictable base, while soft-pinned objects are.
-            if (weight_manager_.IsManagedGroup(metadata.group_id)) continue;
-            if (metadata.IsHardPinned()) continue;
-            if (!has_evictable_nof(metadata)) continue;
-            ++evictable_base;
-            if (!metadata.IsLeaseExpired(now)) continue;
-            if (IsSoftPinActive(metadata, now)) {
-                if (allow_evict_soft_pinned_objects_) {
-                    soft_candidates.push_back(
+    service_.VisitNamespaces(
+        [&](const TenantId& tenant_id, metadata::Namespace& ns) {
+            if (window_full) return;
+            service_.DiscardExpiredProcessingReplicas(ns, now);
+            for (auto object : ns.objects.ReadCursor()) {
+                ++scanned_objects;
+                const auto& metadata = object.metadata();
+                if (service_.weight_manager_.IsManagedGroup(
+                        metadata.group_id)) {
+                    continue;
+                }
+                if (metadata.IsHardPinned()) continue;
+                if (!HasEvictableNoF(metadata)) continue;
+                ++evictable_base;
+                if (!metadata.IsLeaseExpired(now)) continue;
+                if (service_.IsSoftPinActive(metadata, now)) {
+                    if (service_.allow_evict_soft_pinned_objects_) {
+                        soft_candidates.push_back(
+                            {tenant_id, object.ref(), object.key(),
+                             metadata.EvictionDeadline()});
+                    }
+                } else {
+                    no_soft_candidates.push_back(
                         {tenant_id, object.ref(), object.key(),
                          metadata.EvictionDeadline()});
                 }
-            } else {
-                no_soft_candidates.push_back(
-                    {tenant_id, object.ref(), object.key(),
-                     metadata.EvictionDeadline()});
+                if (no_soft_candidates.size() + soft_candidates.size() >=
+                    kNoFCandidateCap) {
+                    window_full = true;
+                    break;
+                }
             }
-            if (no_soft_candidates.size() + soft_candidates.size() >=
-                kNoFCandidateCap) {
-                window_full = true;
-                break;
-            }
-        }
-    });
+        });
+    report.filed = static_cast<uint64_t>(evictable_base);
 
     const long fallback_target_num =
         static_cast<long>(std::ceil(evictable_base * evict_ratio_target));
@@ -15956,106 +16252,61 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         uint64_t freed_bytes{0};
         bool stop_cycle{false};
     };
-    auto evict_candidates = [&](const std::vector<NoFCandidate>& candidates,
-                                long key_limit, uint64_t byte_limit,
-                                bool allow_soft_pinned) -> EvictPassResult {
+    std::vector<Replica> detached_replicas;
+    auto evict_candidates =
+        [&](const std::vector<NoFCandidate>& candidates, long key_limit,
+            uint64_t byte_limit, bool allow_soft_pinned) -> EvictPassResult {
         EvictPassResult result;
         for (const auto& candidate : candidates) {
             if (result.evicted >= key_limit) break;
             if (result.freed_bytes >= byte_limit) break;
-            MetadataAccessorRW accessor(this, candidate.tenant_id,
-                                        candidate.object);
-            if (!accessor.IsPublished()) continue;
-            auto& metadata = accessor.Get();
-            // Re-validate: the state may have changed since Phase 1.
-            if (weight_manager_.IsManagedGroup(metadata.group_id)) continue;
+            metadata::Namespace* ns =
+                service_.namespaces_.Lookup(candidate.tenant_id);
+            if (ns == nullptr) continue;
+            auto hold_opt = ns->objects.Write(candidate.object);
+            if (!hold_opt.has_value() || !hold_opt->has_object()) continue;
+            route::WriteGuard& hold = *hold_opt;
+            ObjectMetadata& metadata = hold.metadata();
+            // Hard-pin and live leases are enforced by the runner, as the
+            // Evictor does for memory eviction.
             if (metadata.IsHardPinned() || !metadata.IsLeaseExpired(now)) {
                 continue;
             }
-            if (!allow_soft_pinned && IsSoftPinActive(metadata, now)) {
-                continue;
+            auto plan = policy.Decide(eviction::Candidate{
+                candidate.tenant_id, hold.key(), metadata, now,
+                /*fallback=*/allow_soft_pinned});
+            if (!plan) continue;
+            auto effect = reclaimer.Apply(*ns, hold, *plan, report);
+            if (!effect) {
+                LOG(WARNING) << "NoFBatchEvict: reclaimer failed for key="
+                             << candidate.key << ", err="
+                             << static_cast<int>(effect.error())
+                             << ", stopping eviction cycle";
+                report.stopped = true;
+                result.stop_cycle = true;
+                break;
             }
-            if (!has_evictable_nof(metadata)) continue;
-
-            // HA strong consistency: persist BEFORE erasing NoF replicas.
-            if (enable_oplog_ && ordered_oplog_writer_) {
-                auto remaining = BuildRemainingReplicaDescriptors(
-                    metadata, is_evictable_nof_media);
-                auto reservation = ReserveBatchOpLogSlot();
-                if (!reservation) {
-                    LOG(WARNING)
-                        << "NoFBatchEvict: OpLog reservation failed for key="
-                        << candidate.key << ", err="
-                        << static_cast<int>(reservation.error())
-                        << ", stopping eviction cycle";
-                    result.stop_cycle = true;
-                    break;
-                }
-                std::vector<ReplicaID> removed_ids;
-                metadata.VisitReplicas(
-                    is_evictable_nof_media,
-                    [&removed_ids](Replica& replica) {
-                        removed_ids.push_back(replica.id());
-                        replica.mark_removed();
-                    });
-                const size_t removed_count = removed_ids.size();
-                tl::expected<OpLogEntry, ErrorCode> persist_result;
-                if (remaining.empty()) {
-                    persist_result = AppendReservedOpLogWithDurableFinalize(
-                        std::move(reservation.value()), OpType::REMOVE,
-                        candidate.tenant_id.value(), candidate.key, {},
-                        [this, removed_ids](
-                            const OpLogEntry& durable_entry) {
-                            FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                                removed_ids);
-                        });
-                } else {
-                    persist_result = AppendReservedOpLogWithDurableFinalize(
-                        std::move(reservation.value()), OpType::PUT_END,
-                        candidate.tenant_id.value(), candidate.key,
-                        SerializeMetadataForOpLogFromReplicaDescriptors(
-                            metadata, remaining),
-                        [this, removed_ids](
-                            const OpLogEntry& durable_entry) {
-                            FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                                removed_ids);
-                        });
-                }
-                if (!persist_result) {
-                    for (const auto& id : removed_ids) {
-                        if (auto* replica = metadata.GetReplicaByID(id);
-                            replica != nullptr) {
-                            replica->cancel_remove();
-                        }
-                    }
-                    LOG(WARNING)
-                        << "NoFBatchEvict: OpLog persist failed for key="
-                        << candidate.key << ", err="
-                        << static_cast<int>(persist_result.error())
-                        << ", skipping eviction";
-                    continue;
-                }
-                result.freed_bytes += metadata.TotalLength() * removed_count;
-                ++result.evicted;
-                continue;
+            report.Add(*effect);
+            const eviction::ObjectView view{ns->id(), candidate.key, metadata};
+            for (eviction::EvictionObserver* observer : observers) {
+                observer->OnApplied(view, *effect);
             }
-
-            // Release the vsegment logical range before dropping the replica;
-            // plain NoF replicas are unaffected by this path.
-            const size_t erased = EraseReplicasWithCacheTotalAccounting(
-                metadata, is_evictable_nof_media);
-            if (erased == 0) continue;
-            result.freed_bytes += metadata.TotalLength() * erased;
+            for (auto& replica : effect->detached) {
+                detached_replicas.push_back(std::move(replica));
+            }
+            const uint64_t released = effect->released_bytes;
+            if (effect->needs_teardown) {
+                reclaimer.TearDown(*ns, hold);
+            }
+            result.freed_bytes += released;
             ++result.evicted;
-            PublishKvRemovedAfterEvict(candidate.key, erased, "disk", metadata,
-                                       candidate.tenant_id);
-            if (!metadata.IsValid()) {
-                accessor.Erase();
-            }
         }
         return result;
     };
 
+    auto older_first = [](const NoFCandidate& lhs, const NoFCandidate& rhs) {
+        return lhs.lease_timeout < rhs.lease_timeout;
+    };
     std::sort(no_soft_candidates.begin(), no_soft_candidates.end(),
               older_first);
     bool stop_cycle = false;
@@ -16072,9 +16323,8 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                                   : 0;
             stop_cycle = pass.stop_cycle;
         }
-        if (!stop_cycle && allow_evict_soft_pinned_objects_ &&
-            nof_eviction_burst_freed_bytes_ + total_freed_size <
-                nof_eviction_burst_lower_bytes_ &&
+        if (!stop_cycle && service_.allow_evict_soft_pinned_objects_ &&
+            burst_freed_bytes_ + total_freed_size < burst_lower_bytes_ &&
             !soft_candidates.empty()) {
             std::sort(soft_candidates.begin(), soft_candidates.end(),
                       older_first);
@@ -16086,8 +16336,6 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             stop_cycle = pass.stop_cycle;
         }
     } else {
-        // Legacy fallback when no NoF usage is available (unit tests or plain
-        // NoF without metrics): one bounded key-count cycle.
         if (fallback_target_num > 0 && !no_soft_candidates.empty()) {
             auto pass = evict_candidates(
                 no_soft_candidates, fallback_target_num,
@@ -16097,7 +16345,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             total_freed_size += pass.freed_bytes;
             stop_cycle = pass.stop_cycle;
         }
-        if (!stop_cycle && allow_evict_soft_pinned_objects_ &&
+        if (!stop_cycle && service_.allow_evict_soft_pinned_objects_ &&
             evicted_count < fallback_lower_num && !soft_candidates.empty()) {
             std::sort(soft_candidates.begin(), soft_candidates.end(),
                       older_first);
@@ -16113,14 +16361,13 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
 
     bool burst_target_reached = false;
     if (byte_budget_mode) {
-        nof_eviction_burst_freed_bytes_ += total_freed_size;
-        burst_target_reached =
-            nof_eviction_burst_freed_bytes_ >= nof_eviction_burst_target_bytes_;
+        burst_freed_bytes_ += total_freed_size;
+        burst_target_reached = burst_freed_bytes_ >= burst_target_bytes_;
     }
-    const uint64_t burst_used_final = nof_eviction_burst_used_bytes_;
-    const uint64_t burst_target_final = nof_eviction_burst_target_bytes_;
-    const uint64_t burst_lower_final = nof_eviction_burst_lower_bytes_;
-    const uint64_t burst_freed_final = nof_eviction_burst_freed_bytes_;
+    const uint64_t burst_used_final = burst_used_bytes_;
+    const uint64_t burst_target_final = burst_target_bytes_;
+    const uint64_t burst_lower_final = burst_lower_bytes_;
+    const uint64_t burst_freed_final = burst_freed_bytes_;
     const uint64_t burst_remaining_final =
         byte_budget_mode && burst_target_final > burst_freed_final
             ? burst_target_final - burst_freed_final
@@ -16128,58 +16375,63 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
 
     if (byte_budget_mode) {
         if (burst_target_reached) {
-            need_nof_eviction_ = false;
+            service_.need_nof_eviction_ = false;
             reset_burst();
         } else if (evicted_count > 0 || stop_cycle) {
-            // Partial progress or backpressure: keep the same target and let
-            // the next cycle continue; a retry must not become a new burst.
-            need_nof_eviction_ = true;
+            service_.need_nof_eviction_ = true;
         } else if (evictable_base == 0) {
-            need_nof_eviction_ = false;
+            service_.need_nof_eviction_ = false;
             reset_burst();
         } else {
-            need_nof_eviction_ = triggered;
+            service_.need_nof_eviction_ = triggered;
         }
     } else {
-        // Legacy behavior: one bounded cycle clears the trigger on progress.
         if (evicted_count > 0) {
-            need_nof_eviction_ = false;
+            service_.need_nof_eviction_ = false;
         } else if (evictable_base == 0) {
-            need_nof_eviction_ = false;
+            service_.need_nof_eviction_ = false;
         }
     }
 
-    if (evicted_count > 0) {
-        if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
-        MasterMetricManager::instance().inc_eviction_success(evicted_count,
-                                                             total_freed_size);
-        MasterMetricManager::instance().inc_nof_eviction_success(
-            evicted_count, total_freed_size);
-    } else {
-        MasterMetricManager::instance().inc_eviction_fail();
-        MasterMetricManager::instance().inc_nof_eviction_fail();
+    if (evicted_count > 0 && service_.vsegment_service_) {
+        service_.vsegment_service_->RefreshMetrics(true);
     }
 
     const auto elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - started_at)
             .count();
-    VLOG(1) << "action=evict_nof_media"
-            << ", evicted_count=" << evicted_count
-            << ", total_freed_size=" << total_freed_size
-            << ", scanned_objects=" << scanned_objects
-            << ", evictable_base=" << evictable_base
-            << ", candidates="
-            << (no_soft_candidates.size() + soft_candidates.size())
-            << ", used_bytes=" << burst_used_final
-            << ", burst_target_bytes=" << burst_target_final
-            << ", burst_lower_bytes=" << burst_lower_final
-            << ", burst_freed_bytes=" << burst_freed_final
-            << ", remaining_bytes=" << burst_remaining_final
-            << ", stop_cycle=" << (stop_cycle ? 1 : 0)
-            << ", elapsed_us=" << elapsed_us;
+    last_stats_ = RunStats{
+        .scanned_objects = scanned_objects,
+        .evictable_base = evictable_base,
+        .candidates = no_soft_candidates.size() + soft_candidates.size(),
+        .used_bytes = burst_used_final,
+        .burst_target_bytes = burst_target_final,
+        .burst_lower_bytes = burst_lower_final,
+        .burst_freed_bytes = burst_freed_final,
+        .burst_remaining_bytes = burst_remaining_final,
+        .stop_cycle = stop_cycle,
+        .elapsed_us = static_cast<uint64_t>(elapsed_us)};
+    for (eviction::EvictionObserver* observer : observers) {
+        observer->OnRunEnd(eviction::Scope::All(), report);
+    }
 
     pt_nof_evict.End(0);
+    return report;
+}
+
+uint64_t MasterService::CurrentNoFUsedBytesForEviction() {
+    const auto usage = nof_segment_manager_.GetUsage();
+    // The physical NoF allocation tracker does not include NoF-medium
+    // vsegment logical usage; add it so vsegment pools size bursts correctly.
+    return usage.used_bytes +
+           vsegment::VSegmentMetrics::Instance().nof_logical_used_bytes();
+}
+
+void MasterService::NoFBatchEvict(double evict_ratio_target,
+                                  double evict_ratio_lowerbound) {
+    if (!nof_eviction_) return;
+    nof_eviction_->runner.Run(evict_ratio_target, evict_ratio_lowerbound);
 }
 
 void MasterService::ClientMonitorFunc() {
