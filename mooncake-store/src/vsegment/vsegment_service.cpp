@@ -25,6 +25,13 @@ int64_t SteadyClockNowNs() {
         .count();
 }
 
+bool IsNoFMediumName(const std::string& medium) {
+    if (medium.size() != 3) return false;
+    return (medium[0] == 'n' || medium[0] == 'N') &&
+           (medium[1] == 'o' || medium[1] == 'O') &&
+           (medium[2] == 'f' || medium[2] == 'F');
+}
+
 std::chrono::milliseconds MetricsRefreshIntervalFromEnv() {
     const char* raw_value = std::getenv(kMetricsRefreshIntervalMsEnv);
     if (raw_value == nullptr) {
@@ -455,6 +462,40 @@ ErrorCode VSegmentService::ReleaseObject(const VSegmentDescriptor& replica,
         VSegmentMetrics::Instance().IncReleaseFailure();
     RefreshMetrics();
     return result == ErrorCode::OBJECT_NOT_FOUND ? ErrorCode::OK : result;
+}
+
+bool VSegmentService::IsNoFProfile(const std::string& profile_name) const {
+    const auto& name =
+        profile_name.empty() ? quota_snapshot_.default_profile : profile_name;
+    for (const auto& profile : quota_snapshot_.profile_specs) {
+        if (profile.name == name)
+            return IsNoFMediumName(profile.required_medium);
+    }
+    return false;
+}
+
+bool VSegmentService::IsNoFVSegment(const std::string& partition_id,
+                                    const std::string& vsegment_id) {
+    if (partition_id.empty() || vsegment_id.empty()) return false;
+    auto manager = FindPartition(partition_id);
+    if (!manager) return false;
+    auto profile_name = manager->ProfileNameOf(vsegment_id);
+    if (!profile_name.has_value()) return false;
+    return IsNoFProfile(*profile_name);
+}
+
+bool VSegmentService::IsLengthWithinProfileCapacity(
+    const std::string& profile_name, uint64_t length) const {
+    const auto& name =
+        profile_name.empty() ? quota_snapshot_.default_profile : profile_name;
+    for (const auto& profile : quota_snapshot_.profile_specs) {
+        if (profile.name != name) continue;
+        if (profile.member_count == 0 || profile.member_extent_size == 0)
+            return false;
+        return length > 0 &&
+               length <= profile.member_extent_size * profile.member_count;
+    }
+    return false;
 }
 
 ErrorCode VSegmentService::RekeyObject(const VSegmentDescriptor& replica,

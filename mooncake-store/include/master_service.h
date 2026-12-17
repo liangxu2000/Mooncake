@@ -1533,6 +1533,15 @@ class MasterService {
     void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
+    // Total NoF bytes in use: classic NoF allocations plus NoF-medium vsegment
+    // logical usage. Used to size NoF eviction bursts and watermarks.
+    uint64_t CurrentNoFUsedBytesForEviction();
+    // Schedules background eviction when a vsegment PutStart fails because the
+    // pool is full for a profile whose per-object capacity could fit the write.
+    void MaybeScheduleEvictionForVSegmentFailure(const std::string& partition_id,
+                                                 const std::string& profile_name,
+                                                 uint64_t length,
+                                                 ErrorCode error);
     using NamespaceEvictionResult = StoreControl::EvictionResult;
     // Evicts memory replicas of one namespace's objects, oldest lease first,
     // until `target_bytes` are freed or nothing more qualifies (see
@@ -1698,6 +1707,8 @@ class MasterService {
     void ReleaseVSegmentReplicaState(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& pred_fn);
+    // True when the replica is a vsegment on a NoF-medium profile.
+    bool IsNoFVSegmentReplica(const Replica& replica) const;
     size_t EraseReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& pred_fn,
@@ -2093,6 +2104,14 @@ class MasterService {
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
+    // One failed-Put NoF eviction trigger owns one burst target: OpLog
+    // backpressure may split the burst across cycles, and the remaining target
+    // must persist so a retry cannot re-apply the ratio to the shrinking pool.
+    std::mutex nof_eviction_burst_mutex_;
+    uint64_t nof_eviction_burst_target_bytes_{0};
+    uint64_t nof_eviction_burst_lower_bytes_{0};
+    uint64_t nof_eviction_burst_freed_bytes_{0};
+    uint64_t nof_eviction_burst_used_bytes_{0};
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
     // policy, the reclaimer the HA and offload settings call for, and the
