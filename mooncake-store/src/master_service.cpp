@@ -15545,23 +15545,30 @@ void MasterService::EvictionThreadFunc() {
         }
 
 #ifdef USE_NOF
-        const auto nof_usage = nof_segment_manager_.GetUsage();
+        const uint64_t nof_capacity_bytes =
+            CurrentNoFCapacityBytesForEviction();
         const uint64_t nof_used_bytes_for_ratio =
             CurrentNoFUsedBytesForEviction();
         const double nof_used_ratio =
-            nof_usage.capacity_bytes > 0
+            nof_capacity_bytes > 0
                 ? static_cast<double>(nof_used_bytes_for_ratio) /
-                      static_cast<double>(nof_usage.capacity_bytes)
+                      static_cast<double>(nof_capacity_bytes)
                 : 0.0;
         if (nof_used_ratio > nof_eviction_high_watermark_ratio_ ||
             (need_nof_eviction_ && nof_eviction_ratio_ > 0.0)) {
-            double nof_evict_ratio_target =
+            // Clamp the target ratio to 1.0 so an over-capacity usage sample
+            // can never size a burst larger than the whole pool (which would
+            // drain every evictable key in one round).
+            double nof_evict_ratio_target = std::min(
+                1.0,
                 std::max(nof_eviction_ratio_,
                          nof_used_ratio - nof_eviction_high_watermark_ratio_ +
-                             nof_eviction_ratio_);
+                             nof_eviction_ratio_));
             double nof_evict_ratio_lowerbound =
-                std::max(nof_evict_ratio_target * 0.5,
-                         nof_used_ratio - nof_eviction_high_watermark_ratio_);
+                std::min(nof_evict_ratio_target,
+                         std::max(nof_evict_ratio_target * 0.5,
+                                  nof_used_ratio -
+                                      nof_eviction_high_watermark_ratio_));
             NoFBatchEvict(nof_evict_ratio_target, nof_evict_ratio_lowerbound);
         }
 #endif
@@ -16178,11 +16185,22 @@ eviction::Report MasterService::NoFEviction::Run(double evict_ratio_target,
         reset_burst();
         if (nof_used_bytes > 0) {
             burst_used_bytes_ = nof_used_bytes;
+            const double clamped_target_ratio =
+                std::min(1.0, std::max(0.0, evict_ratio_target));
+            const double clamped_lower_ratio =
+                std::min(clamped_target_ratio,
+                         std::max(0.0, evict_ratio_lowerbound));
             burst_target_bytes_ = static_cast<uint64_t>(
-                std::ceil(nof_used_bytes * evict_ratio_target));
+                std::ceil(nof_used_bytes * clamped_target_ratio));
             burst_lower_bytes_ = static_cast<uint64_t>(
-                std::ceil(nof_used_bytes * evict_ratio_lowerbound));
+                std::ceil(nof_used_bytes * clamped_lower_ratio));
             if (burst_target_bytes_ == 0) burst_target_bytes_ = 1;
+            if (burst_target_bytes_ > nof_used_bytes) {
+                burst_target_bytes_ = nof_used_bytes;
+            }
+            if (burst_lower_bytes_ > burst_target_bytes_) {
+                burst_lower_bytes_ = burst_target_bytes_;
+            }
         }
     }
     const bool byte_budget_mode = burst_target_bytes_ != 0;
@@ -16426,6 +16444,18 @@ uint64_t MasterService::CurrentNoFUsedBytesForEviction() {
     // vsegment logical usage; add it so vsegment pools size bursts correctly.
     return usage.used_bytes +
            vsegment::VSegmentMetrics::Instance().nof_logical_used_bytes();
+}
+
+uint64_t MasterService::CurrentNoFCapacityBytesForEviction() {
+    std::vector<MountedNoFSegmentSnapshot> mounted_segments;
+    nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
+    uint64_t capacity = 0;
+    for (const auto& snapshot : mounted_segments) {
+        if (snapshot.status == SegmentStatus::OK) {
+            capacity += snapshot.segment.size;
+        }
+    }
+    return capacity;
 }
 
 void MasterService::NoFBatchEvict(double evict_ratio_target,

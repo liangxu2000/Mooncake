@@ -1536,6 +1536,10 @@ class MasterService {
     // Total NoF bytes in use: classic NoF allocations plus NoF-medium vsegment
     // logical usage. Used to size NoF eviction bursts and watermarks.
     uint64_t CurrentNoFUsedBytesForEviction();
+    // Total capacity of all mounted OK NoF segments. Derived from the mounted
+    // segment snapshot instead of StorageUsageTracker so multi-segment pools
+    // (vsegment members) always size watermarks against the full pool.
+    uint64_t CurrentNoFCapacityBytesForEviction();
     // Schedules background eviction when a vsegment PutStart fails because the
     // pool is full for a profile whose per-object capacity could fit the write.
     void MaybeScheduleEvictionForVSegmentFailure(const std::string& partition_id,
