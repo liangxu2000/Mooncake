@@ -16449,13 +16449,37 @@ uint64_t MasterService::CurrentNoFUsedBytesForEviction() {
 uint64_t MasterService::CurrentNoFCapacityBytesForEviction() {
     std::vector<MountedNoFSegmentSnapshot> mounted_segments;
     nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
-    uint64_t capacity = 0;
+    uint64_t mounted_capacity = 0;
+    std::unordered_set<std::string> mounted_segment_ids;
     for (const auto& snapshot : mounted_segments) {
         if (snapshot.status == SegmentStatus::OK) {
-            capacity += snapshot.segment.size;
+            mounted_capacity += snapshot.segment.size;
+            mounted_segment_ids.insert(UuidToString(snapshot.segment_id));
         }
     }
-    return capacity;
+    // During master restart the NoF segments are re-registered one by one, so
+    // the mounted snapshot can briefly contain only a subset of the vsegment
+    // pool. Size the watermark against the persisted quota capacity for the
+    // not-yet-mounted extents as well; otherwise used/capacity is inflated and
+    // a restart window can trigger an oversized eviction burst.
+    uint64_t unmounted_vsegment_capacity = 0;
+    if (vsegment_service_) {
+        uint64_t quota_capacity = 0;
+        uint64_t mounted_quota_capacity = 0;
+        const auto& quota_snapshot = vsegment_service_->quota_snapshot();
+        for (const auto& quota : quota_snapshot.quotas) {
+            for (const auto& extent : quota.extents) {
+                quota_capacity += extent.length;
+                if (mounted_segment_ids.contains(extent.segment_id)) {
+                    mounted_quota_capacity += extent.length;
+                }
+            }
+        }
+        if (quota_capacity > mounted_quota_capacity) {
+            unmounted_vsegment_capacity = quota_capacity - mounted_quota_capacity;
+        }
+    }
+    return mounted_capacity + unmounted_vsegment_capacity;
 }
 
 void MasterService::NoFBatchEvict(double evict_ratio_target,
