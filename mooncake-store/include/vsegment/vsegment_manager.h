@@ -139,6 +139,11 @@ struct VSegmentManagerStats {
     // NoF-medium logical usage (logical_capacity - free_bytes of non-retired
     // vsegments whose profile required_medium is NoF).
     uint64_t nof_logical_used_bytes{0};
+    // Memory-medium logical usage (logical_capacity - free_bytes of
+    // non-retired vsegments whose profile required_medium is not NoF).
+    uint64_t memory_logical_used_bytes{0};
+    // Formed logical capacity of non-retired memory-medium vsegments.
+    uint64_t memory_logical_capacity_bytes{0};
     // Bytes held by in-flight PutStart reservations (part of allocated).
     uint64_t reserved_bytes{0};
     size_t preparing{0};

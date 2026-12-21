@@ -2179,6 +2179,10 @@ class VSegmentNoFOperationState final : public OperationState {
    public:
     std::vector<TransferFuture> children;
     bool submission_failed{false};
+    // Submission failures carry the retryable availability error rather than
+    // INVALID_PARAMS: a failed first-time controller attach / open is a
+    // transient transport condition, not a malformed request.
+    ErrorCode submission_error{ErrorCode::TRANSFER_FAIL};
 
     bool is_completed() override {
         for (const auto& child : children) {
@@ -2191,8 +2195,7 @@ class VSegmentNoFOperationState final : public OperationState {
     void wait_for_completion() override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (result_) return;
-        auto error =
-            submission_failed ? ErrorCode::INVALID_PARAMS : ErrorCode::OK;
+        auto error = submission_failed ? submission_error : ErrorCode::OK;
         for (auto& child : children) {
             const auto child_error = child.get();
             if (child_error != ErrorCode::OK) error = child_error;
@@ -2239,12 +2242,14 @@ std::optional<TransferFuture> TransferSubmitter::submitVSegment(
             handle.transport_endpoint_ = request.endpoint;
             handle.buffer_address_ = request.transfer.physical_offset;
             handle.size_ = end;
+            ErrorCode submit_error = ErrorCode::TRANSFER_FAIL;
             auto child = submitNofOperation(
                 handle,
                 reinterpret_cast<void*>(request.transfer.client_address),
-                request.transfer.length, op_code);
+                request.transfer.length, op_code, &submit_error);
             if (!child) {
                 state->submission_failed = true;
+                state->submission_error = submit_error;
                 break;
             }
             state->children.push_back(std::move(*child));
@@ -3315,12 +3320,16 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeWrite(
 
 std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     const AllocatedBuffer::Descriptor& handle, void* ptr, size_t size,
-    const TransferRequest::OpCode op_code) {
+    const TransferRequest::OpCode op_code, ErrorCode* error_out) {
+    auto set_error = [error_out](ErrorCode code) {
+        if (error_out != nullptr) *error_out = code;
+    };
     if (!nof_pool_) {
         // Runtime form of the former "NoF transfer requested while USE_NOF
         // is disabled" error.
         LOG(ERROR) << "NoF transfer requested but NoF is unavailable "
                       "(no initiator in this process)";
+        set_error(ErrorCode::TRANSFER_FAIL);
         return std::nullopt;
     }
     if (handle.transport_endpoint_.empty() || handle.size_ < size) {
@@ -3328,14 +3337,23 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
                    << handle.transport_endpoint_
                    << ", buffer_size=" << handle.size_
                    << ", request_size=" << size;
+        set_error(ErrorCode::INVALID_PARAMS);
         return std::nullopt;
     }
 
+    const uint64_t attach_retries_before = nof_initiator_->AttachRetryCount();
     NofSegmentHandle* seg_handle =
         nof_initiator_->OpenSegment(handle.transport_endpoint_);
+    const uint64_t attach_retries_after = nof_initiator_->AttachRetryCount();
+    if (nof_metric_ != nullptr && attach_retries_after > attach_retries_before) {
+        nof_metric_->RecordAttachRetries(attach_retries_after -
+                                         attach_retries_before);
+    }
     if (!seg_handle) {
+        if (nof_metric_ != nullptr) nof_metric_->RecordAttachFailure();
         LOG(ERROR) << "Failed to open NoF segment endpoint="
                    << handle.transport_endpoint_;
+        set_error(ErrorCode::NOF_ENDPOINT_UNAVAILABLE);
         return std::nullopt;
     }
 
@@ -3351,6 +3369,7 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
         LOG(ERROR) << "NoF request offset=" << handle.buffer_address_
                    << ", ptr=" << ptr << ", size=" << size
                    << " is not aligned to block size " << block_size;
+        set_error(ErrorCode::INVALID_PARAMS);
         return std::nullopt;
     }
 

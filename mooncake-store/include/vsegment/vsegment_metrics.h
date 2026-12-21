@@ -25,6 +25,8 @@ struct VSegmentGaugeValues {
     uint64_t formed_capacity_bytes{0};
     uint64_t formed_free_bytes{0};
     uint64_t nof_logical_used_bytes{0};
+    uint64_t memory_logical_used_bytes{0};
+    uint64_t memory_logical_capacity_bytes{0};
     uint64_t reservations{0};
     uint64_t committed_allocations{0};
     uint64_t pending_creations{0};
@@ -61,6 +63,12 @@ class VSegmentMetrics {
     uint64_t nof_logical_used_bytes() const {
         return nof_logical_used_bytes_.load();
     }
+    uint64_t memory_logical_used_bytes() const {
+        return memory_logical_used_bytes_.load();
+    }
+    uint64_t memory_logical_capacity_bytes() const {
+        return memory_logical_capacity_bytes_.load();
+    }
     // allocated / total_capacity; 0 when no capacity is owned.
     double used_ratio() const;
 
@@ -75,6 +83,8 @@ class VSegmentMetrics {
     std::atomic<uint64_t> formed_capacity_bytes_{0};
     std::atomic<uint64_t> formed_free_bytes_{0};
     std::atomic<uint64_t> nof_logical_used_bytes_{0};
+    std::atomic<uint64_t> memory_logical_used_bytes_{0};
+    std::atomic<uint64_t> memory_logical_capacity_bytes_{0};
     std::atomic<uint64_t> reservations_{0};
     std::atomic<uint64_t> committed_allocations_{0};
     std::atomic<uint64_t> pending_creations_{0};

@@ -1342,6 +1342,11 @@ VSegmentManagerStats VSegmentManager::Stats() const {
                 IsNoFMedium(profile->second.required_medium)) {
                 stats.nof_logical_used_bytes +=
                     managed.view.logical_capacity - free_bytes;
+            } else {
+                stats.memory_logical_used_bytes +=
+                    managed.view.logical_capacity - free_bytes;
+                stats.memory_logical_capacity_bytes +=
+                    managed.view.logical_capacity;
             }
             stats.reserved_bytes += managed.logical_allocator->ReservedBytes();
             stats.reservations +=
