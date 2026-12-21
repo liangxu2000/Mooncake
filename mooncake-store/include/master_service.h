@@ -247,6 +247,17 @@ class MasterService {
     // quota) for the periodic "VSegment Storage" log line; returns an empty
     // string when vsegment is disabled.
     std::string GetVSegmentStorageLogLine() const;
+    // True when vsegment is either disabled or fully initialized and its pool
+    // has formed capacity. False while auto-plan is waiting to publish or the
+    // background init / first reconcile sweep is still running, so /health does
+    // not advertise readiness before writes can succeed.
+    [[nodiscard]] bool IsVSegmentReadyForTraffic() const;
+    // True while vsegment is expected/initializing; PutStart returns the
+    // retryable VSEGMENT_SERVICE_NOT_READY instead of falling back to classic
+    // allocation and failing with NO_AVAILABLE_HANDLE.
+    [[nodiscard]] bool IsVSegmentInitializingForTraffic() const;
+    // Human-readable vsegment init state for health diagnostics.
+    [[nodiscard]] std::string GetVSegmentInitStateName() const;
     void SetVSegmentService(
         std::shared_ptr<vsegment::VSegmentService> service) {
         vsegment_service_ = std::move(service);
@@ -1630,7 +1641,14 @@ class MasterService {
         return std::make_unique<metadata::Namespace>(
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id));
+                               : policy_->OnNamespaceCreated(tenant_id),
+            // Memory eviction must also rank memory-medium vsegment replicas.
+            // File completed classic memory replicas and completed
+            // memory-medium vsegment replicas here.
+            std::make_unique<metadata::LeaseEvictionIndex>(
+                [this](const Replica& replica) {
+                    return IsMemoryEvictionIndexReplica(replica);
+                }));
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -1694,6 +1712,10 @@ class MasterService {
     void ReleaseVSegmentReplicaState(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& pred_fn);
+    // Replica kinds that memory eviction may take and the lease eviction index
+    // therefore files: completed classic memory replicas and completed
+    // memory-medium vsegment replicas.
+    bool IsMemoryEvictionIndexReplica(const Replica& replica) const;
     size_t EraseReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& pred_fn,

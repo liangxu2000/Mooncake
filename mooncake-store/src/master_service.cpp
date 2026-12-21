@@ -6057,6 +6057,78 @@ void MasterService::ReleaseVSegmentReplicaState(
         });
 }
 
+bool MasterService::IsMemoryEvictionIndexReplica(const Replica& replica) const {
+    if (!replica.is_completed()) return false;
+    return replica.is_memory_replica() || replica.is_vsegment_replica();
+}
+
+bool MasterService::IsVSegmentReadyForTraffic() const {
+    bool auto_plan_enabled = false;
+    {
+        std::lock_guard<std::mutex> lock(vsegment_auto_plan_mutex_);
+        auto_plan_enabled = vsegment_auto_plan_policy_.member_count > 0;
+        if (auto_plan_enabled) {
+            if (vsegment_auto_plan_gave_up_) return false;
+            if (!vsegment_auto_plan_published_) return false;
+        }
+    }
+    const auto state = vsegment_init_state_.load(std::memory_order_acquire);
+    if (state == VSegmentInitState::kInProgress) return false;
+    if (state == VSegmentInitState::kIdle) {
+        // Non-etcd/non-vsegment deployments never leave kIdle init mode.
+        return !auto_plan_enabled && vsegment_service_ == nullptr;
+    }
+    if (state == VSegmentInitState::kNoQuota) {
+        return !auto_plan_enabled && vsegment_service_ == nullptr;
+    }
+    // kReady: the service and its first reconcile sweep are published. With a
+    // profile quota configured, require at least one formed vsegment so a
+    // just-started pool is not reported ready before any writable handle
+    // exists.
+    const auto service = vsegment_service_;
+    if (!service) return !auto_plan_enabled;
+    if (service->quota_snapshot().profile_specs.empty()) return true;
+    return vsegment::VSegmentMetrics::Instance().formed_capacity_bytes() > 0;
+}
+
+bool MasterService::IsVSegmentInitializingForTraffic() const {
+    bool auto_plan_enabled = false;
+    {
+        std::lock_guard<std::mutex> lock(vsegment_auto_plan_mutex_);
+        auto_plan_enabled = vsegment_auto_plan_policy_.member_count > 0;
+        if (auto_plan_enabled && !vsegment_auto_plan_gave_up_ &&
+            !vsegment_auto_plan_published_) {
+            return true;
+        }
+    }
+    const auto state = vsegment_init_state_.load(std::memory_order_acquire);
+    if (state == VSegmentInitState::kInProgress) return true;
+    if (auto_plan_enabled && vsegment_service_ == nullptr) return true;
+    return vsegment_service_ != nullptr &&
+           state != VSegmentInitState::kReady;
+}
+
+std::string MasterService::GetVSegmentInitStateName() const {
+    {
+        std::lock_guard<std::mutex> lock(vsegment_auto_plan_mutex_);
+        if (vsegment_auto_plan_policy_.member_count > 0 &&
+            !vsegment_auto_plan_published_ && !vsegment_auto_plan_gave_up_) {
+            return "auto_plan_pending";
+        }
+    }
+    switch (vsegment_init_state_.load(std::memory_order_acquire)) {
+        case VSegmentInitState::kIdle:
+            return "idle";
+        case VSegmentInitState::kInProgress:
+            return "in_progress";
+        case VSegmentInitState::kReady:
+            return "ready";
+        case VSegmentInitState::kNoQuota:
+            return "no_quota";
+    }
+    return "unknown";
+}
+
 size_t MasterService::EraseReplicasWithCacheTotalAccounting(
     ObjectMetadata& metadata,
     const std::function<bool(const Replica&)>& pred_fn,
@@ -10107,6 +10179,14 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                                   slice_length, config, "put_start");
     if (!plan) {
         return tl::make_unexpected(plan.error());
+    }
+    if (IsVSegmentInitializingForTraffic()) {
+        // VSegment is configured but its pool is not ready yet. Falling back
+        // to classic allocation here fails with NO_AVAILABLE_HANDLE(-200),
+        // which looks like a permanent capacity error; return the retryable
+        // VSEGMENT_SERVICE_NOT_READY instead.
+        LOG(INFO) << "PutStart deferred: vsegment pool initializing, key=" << key;
+        return tl::make_unexpected(ErrorCode::VSEGMENT_SERVICE_NOT_READY);
     }
     if (auto routed =
             RouteWriteStartToSlotOwner("PutStart", /*upsert=*/false, client_id,
@@ -14877,13 +14957,37 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const auto now = std::chrono::system_clock::now();
-        double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
+        // Memory pool usage covers two disjoint accounting paths: classic
+        // memory replicas (segment allocator tracker) and memory-medium
+        // vsegment extents (which allocate directly from carved segments and
+        // are invisible to the classic allocator). Compare each against its
+        // own capacity and take the higher ratio so a full vsegment profile
+        // triggers the same memory watermark.
+        const auto memory_usage = segment_manager_.GetMemoryUsage();
+        const auto& vsegment_metrics = vsegment::VSegmentMetrics::Instance();
+        const uint64_t vsegment_memory_used =
+            vsegment_metrics.allocated_bytes();
+        const uint64_t vsegment_memory_capacity =
+            vsegment_metrics.formed_capacity_bytes();
+        const double classic_memory_ratio = memory_usage.used_ratio();
+        const double vsegment_memory_ratio =
+            vsegment_memory_capacity > 0
+                ? static_cast<double>(vsegment_memory_used) /
+                      static_cast<double>(vsegment_memory_capacity)
+                : 0.0;
+        const double used_ratio =
+            std::max(classic_memory_ratio, vsegment_memory_ratio);
         if (used_ratio > eviction_high_watermark_ratio_ ||
             (need_mem_eviction_ && eviction_ratio_ > 0.0)) {
             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
                       << " high_watermark=" << eviction_high_watermark_ratio_
                       << " need_mem_eviction=" << need_mem_eviction_
-                      << " eviction_ratio=" << eviction_ratio_;
+                      << " eviction_ratio=" << eviction_ratio_
+                      << " classic_memory_ratio=" << classic_memory_ratio
+                      << " vsegment_memory_ratio=" << vsegment_memory_ratio
+                      << " vsegment_memory_used=" << vsegment_memory_used
+                      << " vsegment_memory_capacity="
+                      << vsegment_memory_capacity;
             double evict_ratio_target = std::max(
                 eviction_ratio_,
                 used_ratio - eviction_high_watermark_ratio_ + eviction_ratio_);
@@ -15528,6 +15632,11 @@ void MasterService::BatchEvict(double evict_ratio_target,
     } else if (report.filed > 0) {
         metrics.inc_eviction_fail();
         metrics.inc_mem_eviction_fail();
+    }
+    // Released memory vsegment extents must be visible to the next watermark
+    // sample immediately, not after the periodic metrics-throttle window.
+    if (vsegment_service_) {
+        vsegment_service_->RefreshMetrics(true);
     }
 
     }
