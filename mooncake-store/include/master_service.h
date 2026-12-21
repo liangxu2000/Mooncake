@@ -2778,7 +2778,11 @@ class MasterService {
     // NoF 段挂载后发布中立描述符 + 挂载记录（medium="NoF"），使 planner 能发现
     // 并生成 NoF profile/quota（NOF-246 结论 A）。
     void PublishNoFSegmentOwnerForCvm(const NoFSegment& segment);
-    void RemoveSegmentOwnerForCvm(const UUID& segment_id);
+    // keep_descriptor=true：仅删除本 master 的挂载记录，保留 etcd 中立描述符。
+    // 供 NoF 心跳卸载使用：vsegment quota snapshot 以 segment_id 固定引用物理段，
+    // 恢复重注册需按 te_endpoint 复用旧 descriptor id 才能与快照对齐。
+    void RemoveSegmentOwnerForCvm(const UUID& segment_id,
+                                  bool keep_descriptor = false);
     // 方案一 A（代际替换）：worker 每次进程启动都以新 client_id 重挂段。
     // stale_evict_thread_ drain 时调用本方法（MountSegment 尾部经
     // EnqueueStaleGenerationEvict 异步入队，见下方），在「同 segment_name

@@ -386,6 +386,11 @@ VSegmentService::StartPutReplicasOwned(
                 if (rollback != ErrorCode::OK)
                     return tl::make_unexpected(rollback);
             }
+            LOG(WARNING) << "vsegment put start failed: partition="
+                         << partition_id << ", profile=" << profile_name
+                         << ", length=" << length
+                         << ", error=" << static_cast<int>(result.error)
+                         << ", detail=" << result.detail;
             return tl::make_unexpected(result.error);
         }
         selected.push_back(result.replica.vsegment_id);

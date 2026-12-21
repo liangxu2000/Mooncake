@@ -4595,7 +4595,8 @@ void MasterService::PublishNoFSegmentOwnerForCvm(const NoFSegment& segment) {
     }
 }
 
-void MasterService::RemoveSegmentOwnerForCvm(const UUID& segment_id) {
+void MasterService::RemoveSegmentOwnerForCvm(const UUID& segment_id,
+                                             bool keep_descriptor) {
     if (!enable_ha_ || ha_backend_type_ != "etcd" || master_id_.empty() ||
         cluster_id_.empty()) {
         return;
@@ -4612,6 +4613,14 @@ void MasterService::RemoveSegmentOwnerForCvm(const UUID& segment_id) {
         LOG(WARNING) << "RemoveSegmentOwnerForCvm DeleteMountEntry failed: "
                         "segment="
                      << id << " master=" << master_id_ << " err=" << err;
+        return;
+    }
+
+    if (keep_descriptor) {
+        LOG(INFO) << "RemoveSegmentOwnerForCvm kept descriptor "
+                     "(heartbeat unmount; segment_id pinned by vsegment quota): "
+                     "segment="
+                  << id << " master=" << master_id_;
         return;
     }
 
@@ -5239,7 +5248,7 @@ std::optional<std::string> MasterService::ResolveSlotOwnerMasterId(
 #else
 void MasterService::PublishSegmentOwnerForCvm(const Segment&) {}
 void MasterService::PublishNoFSegmentOwnerForCvm(const NoFSegment&) {}
-void MasterService::RemoveSegmentOwnerForCvm(const UUID&) {}
+void MasterService::RemoveSegmentOwnerForCvm(const UUID&, bool) {}
 void MasterService::EvictStaleGenerationForHost(const Segment&, const UUID&) {}
 void MasterService::EnqueueStaleGenerationEvict(const Segment&, const UUID&) {}
 void MasterService::StaleEvictThreadFunc() {}
@@ -5749,6 +5758,16 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
         }
         // SEGMENT_ALREADY_EXISTS 按幂等成功；继续发布描述符，覆盖降级期间
         // 可能缺失的 etcd 记录。
+    }
+    // 与 MountSegment 对称：NoF 段（重）挂成功即清除该段的运行时 invalid
+    // 报告（endpoint/name/segment_id 三形式），避免瞬态传输错误长期阻碍
+    // 新 vsegment 分配。
+    {
+        std::lock_guard<std::shared_mutex> invalid_lock(
+            invalid_endpoints_mutex_);
+        invalid_replica_endpoints_.erase(effective_segment.te_endpoint);
+        invalid_replica_endpoints_.erase(effective_segment.name);
+        invalid_replica_endpoints_.erase(UuidToString(effective_segment.id));
     }
     PublishNoFSegmentOwnerForCvm(effective_segment);
     InvalidateVSegmentLayoutCache();
@@ -16806,7 +16825,11 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
         std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
         nof_heartbeat_states_.erase(snapshot.segment_id);
     }
-    RemoveSegmentOwnerForCvm(snapshot.segment_id);
+    // 保留 etcd descriptor：vsegment quota snapshot 以旧 segment_id 固定
+    // 引用该物理段；恢复后 nof_register 按 te_endpoint 复用旧 id 才能与
+    // 快照对齐，否则全部 NoF vsegment 成员解析失败（SEGMENT_NOT_FOUND）。
+    RemoveSegmentOwnerForCvm(snapshot.segment_id,
+                             /*keep_descriptor=*/true);
     InvalidateVSegmentLayoutCache();
     MasterMetricManager::instance()
         .inc_nof_segments_unmounted_by_heartbeat_total();
@@ -16926,6 +16949,31 @@ void MasterService::NofHeartbeatThreadFunc() {
                     it->second.last_success_at = success_time;
                     it->second.next_probe_at =
                         success_time + nof_heartbeat_interval_sec_;
+                }
+            }
+            // 探测成功证明端点可达：清除运行时 invalid-endpoint 报告中该段的
+            // 三种形式（endpoint/name/segment_id），避免瞬态传输错误把物理段
+            // 永久排除在新 vsegment 分配之外（池无法扩容到水位线）。
+            {
+                std::lock_guard<std::shared_mutex> invalid_lock(
+                    invalid_endpoints_mutex_);
+                const std::string segment_id_str =
+                    UuidToString(probe_target->segment_id);
+                size_t cleared = invalid_replica_endpoints_.erase(
+                    probe_target->segment.te_endpoint);
+                cleared += invalid_replica_endpoints_.erase(
+                    probe_target->segment.name);
+                cleared += invalid_replica_endpoints_.erase(segment_id_str);
+                if (cleared > 0) {
+                    LOG(INFO) << "cleared invalid replica endpoints on "
+                                 "nof_heartbeat_success: segment_id="
+                              << probe_target->segment_id
+                              << ", segment_name=" << probe_target->segment.name
+                              << ", endpoint="
+                              << probe_target->segment.te_endpoint
+                              << ", cleared=" << cleared
+                              << ", invalid_endpoints_total="
+                              << invalid_replica_endpoints_.size();
                 }
             }
             VLOG(1) << "segment_id=" << probe_target->segment_id
