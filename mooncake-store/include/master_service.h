@@ -1483,7 +1483,16 @@ class MasterService {
         size_t chunk_object_count,
         std::optional<ReplicaID> expected_max_replica_id,
         const WeightMetadataSnapshot* legacy_weight_metadata,
-        bool skip_existing_objects = false);
+        bool skip_existing_objects = false,
+        bool rejournal_restored_state = false);
+
+    // Re-journal the inherited promotion state into this master's own
+    // per-master OpLog stream so a later restart/self-recovery (or a
+    // downstream standby) sees the state that was only present in the
+    // previous primary's stream.
+    tl::expected<void, ErrorCode> RejournalPromotedStateToOwnOpLog(
+        const std::vector<std::pair<TenantId, route::ObjectRef>>& installed,
+        const std::vector<StandbySegmentInfo>& segments);
 
     // Tolerant legacy snapshot restore (#3760), one phase per method so each
     // stays single-purpose.

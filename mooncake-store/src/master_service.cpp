@@ -8724,7 +8724,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
 
     auto result = RestoreFromStandbyStateCore(
         legacy_objects, metadata_store, initial_oplog_sequence_id, segments,
-        chunk_object_count, expected_max_replica_id, legacy_weight_metadata);
+        chunk_object_count, expected_max_replica_id, legacy_weight_metadata,
+        /*skip_existing_objects=*/false, /*rejournal_restored_state=*/true);
 
     lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
                                               : RestoreLifecycleState::kFailed,
@@ -8789,7 +8790,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata,
-    bool skip_existing_objects) {
+    bool skip_existing_objects, bool rejournal_restored_state) {
     if (enable_dfs_ && !use_kvcs_) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
                       "restoration is not supported";
@@ -9358,6 +9359,34 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                   << total;
     }
 
+    // In CVM deployments every primary writes its own per-master OpLog
+    // stream. After failover the inherited metadata is only present in the
+    // dead primary's stream, so re-journal it into this master's stream
+    // before serving; otherwise a subsequent restart (self OpLog recovery)
+    // or a downstream standby would only see writes made after promotion.
+    if (rejournal_restored_state && enable_oplog_) {
+        const bool per_master_streams = enable_ha_ &&
+                                        ha_backend_type_ == "etcd" &&
+                                        !master_id_.empty() &&
+                                        !cluster_id_.empty();
+        if (per_master_streams) {
+            if (!ordered_oplog_writer_) {
+                LOG(ERROR) << "Promotion re-journal needs an OpLog writer but "
+                              "none is available; failing the restore";
+                rollback_restored_state();
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            auto journaled =
+                RejournalPromotedStateToOwnOpLog(installed, segments);
+            if (!journaled) {
+                LOG(ERROR) << "Promotion re-journal failed: "
+                           << toString(journaled.error());
+                rollback_restored_state();
+                return tl::make_unexpected(journaled.error());
+            }
+        }
+    }
+
     // Publish the accounting swap only after nothing can fail anymore: the
     // fail-closed paths above must stay a no-op for the exported gauges, and
     // the client/snapshot mutexes held here mean no concurrent reader can see
@@ -9382,6 +9411,100 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                      << " stale replicas on unloaded segments, skipped "
                      << skipped_stale_object_count << " objects";
     }
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::RejournalPromotedStateToOwnOpLog(
+    const std::vector<std::pair<TenantId, route::ObjectRef>>& installed,
+    const std::vector<StandbySegmentInfo>& segments) {
+    if (!enable_oplog_ || !ordered_oplog_writer_) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    std::vector<OpLogEntry> entries;
+    entries.reserve(segments.size() + installed.size());
+    size_t segment_entries = 0;
+    for (const auto& segment : segments) {
+        if (segment.transport_endpoint.empty()) continue;
+        SegmentMountOp op;
+        op.segment_name = segment.segment_name;
+        op.transport_endpoint = segment.transport_endpoint;
+        op.capacity = segment.capacity;
+        op.is_memory_segment = segment.is_memory_segment;
+        op.file_path = segment.file_path;
+        auto bytes = struct_pack::serialize(op);
+        OpLogEntry entry;
+        entry.op_type = OpType::SEGMENT_MOUNT;
+        entry.tenant_id = TenantId::Default().value();
+        entry.object_key = segment.transport_endpoint;
+        entry.payload.assign(bytes.begin(), bytes.end());
+        entries.push_back(std::move(entry));
+        ++segment_entries;
+    }
+    size_t object_entries = 0;
+    for (const auto& [tenant_id, ref] : installed) {
+        MetadataAccessorRO accessor(this, tenant_id, ref.key);
+        if (!accessor.IsPublished()) continue;
+        OpLogEntry entry;
+        entry.op_type = OpType::PUT_END;
+        entry.tenant_id = tenant_id.value();
+        entry.object_key = ref.key;
+        entry.payload = SerializeMetadataForOpLog(accessor.Get());
+        entries.push_back(std::move(entry));
+        ++object_entries;
+    }
+    if (entries.empty()) {
+        LOG(INFO) << "CVM promotion re-journal: inherited state is empty";
+        return {};
+    }
+
+    const size_t max_batch =
+        oplog_batch_max_entries_ > 0
+            ? static_cast<size_t>(oplog_batch_max_entries_)
+            : size_t{1};
+    size_t durable_batches = 0;
+    size_t durable_entries = 0;
+    for (size_t offset = 0; offset < entries.size(); offset += max_batch) {
+        const size_t end = std::min(entries.size(), offset + max_batch);
+        std::vector<OpLogEntry> chunk;
+        chunk.reserve(end - offset);
+        for (size_t i = offset; i < end; ++i) {
+            chunk.push_back(std::move(entries[i]));
+        }
+        const size_t chunk_size = chunk.size();
+        auto remaining = std::make_shared<std::atomic<size_t>>(chunk_size);
+        auto done = std::make_shared<std::promise<void>>();
+        auto durable_future = done->get_future();
+        auto on_durable = [remaining, done](const OpLogEntry&) {
+            if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                done->set_value();
+            }
+        };
+        auto appended = AppendOpLogBatchWithDurableFinalize(
+            std::move(chunk), std::move(on_durable));
+        if (!appended) {
+            LOG(ERROR) << "CVM promotion re-journal enqueue failed: "
+                       << toString(appended.error());
+            return tl::make_unexpected(appended.error());
+        }
+        if (restore_repair_durable_timeout_ms_ == 0) {
+            durable_future.wait();
+        } else {
+            const auto status = durable_future.wait_for(
+                std::chrono::milliseconds(restore_repair_durable_timeout_ms_));
+            if (status != std::future_status::ready) {
+                LOG(ERROR) << "CVM promotion re-journal batch not durable within "
+                           << restore_repair_durable_timeout_ms_
+                           << "ms, failing the restore";
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+        }
+        ++durable_batches;
+        durable_entries += chunk_size;
+    }
+    LOG(INFO) << "CVM promotion re-journal committed: objects=" << object_entries
+              << ", segments=" << segment_entries
+              << ", entries=" << durable_entries
+              << ", batches=" << durable_batches;
     return {};
 }
 
@@ -15672,31 +15795,46 @@ void MasterService::EvictionThreadFunc() {
         }
 
 #ifdef USE_NOF
-        const uint64_t nof_capacity_bytes =
-            CurrentNoFCapacityBytesForEviction();
-        const uint64_t nof_used_bytes_for_ratio =
-            CurrentNoFUsedBytesForEviction();
-        const double nof_used_ratio =
-            nof_capacity_bytes > 0
-                ? static_cast<double>(nof_used_bytes_for_ratio) /
-                      static_cast<double>(nof_capacity_bytes)
-                : 0.0;
-        if (nof_used_ratio > nof_eviction_high_watermark_ratio_ ||
-            (need_nof_eviction_ && nof_eviction_ratio_ > 0.0)) {
-            // Clamp the target ratio to 1.0 so an over-capacity usage sample
-            // can never size a burst larger than the whole pool (which would
-            // drain every evictable key in one round).
-            double nof_evict_ratio_target = std::min(
-                1.0,
-                std::max(nof_eviction_ratio_,
-                         nof_used_ratio - nof_eviction_high_watermark_ratio_ +
-                             nof_eviction_ratio_));
-            double nof_evict_ratio_lowerbound =
-                std::min(nof_evict_ratio_target,
-                         std::max(nof_evict_ratio_target * 0.5,
-                                  nof_used_ratio -
-                                      nof_eviction_high_watermark_ratio_));
-            NoFBatchEvict(nof_evict_ratio_target, nof_evict_ratio_lowerbound);
+        // A serving transition is not ready for traffic until the vsegment
+        // pool has been rebuilt (descriptors re-registered, quotas loaded).
+        // During that window the NoF capacity/usage snapshot is transitional;
+        // evaluating the watermark there can trigger a spurious eviction
+        // burst before the master is ready.
+        if (!IsVSegmentInitializingForTraffic()) {
+            const uint64_t nof_capacity_bytes =
+                CurrentNoFCapacityBytesForEviction();
+            const uint64_t nof_used_bytes_for_ratio =
+                CurrentNoFUsedBytesForEviction();
+            const double nof_used_ratio =
+                nof_capacity_bytes > 0
+                    ? static_cast<double>(nof_used_bytes_for_ratio) /
+                          static_cast<double>(nof_capacity_bytes)
+                    : 0.0;
+            if (nof_used_ratio > nof_eviction_high_watermark_ratio_ ||
+                (need_nof_eviction_ && nof_eviction_ratio_ > 0.0)) {
+                LOG(INFO) << "[NOF-EVICT-TRIGGER] nof_used_ratio="
+                          << nof_used_ratio << " high_watermark="
+                          << nof_eviction_high_watermark_ratio_
+                          << " need_nof_eviction=" << need_nof_eviction_
+                          << " eviction_ratio=" << nof_eviction_ratio_
+                          << " nof_used_bytes=" << nof_used_bytes_for_ratio
+                          << " nof_capacity_bytes=" << nof_capacity_bytes;
+                // Clamp the target ratio to 1.0 so an over-capacity usage sample
+                // can never size a burst larger than the whole pool (which would
+                // drain every evictable key in one round).
+                double nof_evict_ratio_target = std::min(
+                    1.0,
+                    std::max(nof_eviction_ratio_,
+                             nof_used_ratio - nof_eviction_high_watermark_ratio_ +
+                                 nof_eviction_ratio_));
+                double nof_evict_ratio_lowerbound =
+                    std::min(nof_evict_ratio_target,
+                             std::max(nof_evict_ratio_target * 0.5,
+                                      nof_used_ratio -
+                                          nof_eviction_high_watermark_ratio_));
+                NoFBatchEvict(nof_evict_ratio_target,
+                              nof_evict_ratio_lowerbound);
+            }
         }
 #endif
 

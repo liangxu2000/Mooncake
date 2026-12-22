@@ -1397,6 +1397,13 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                           return -1;
                                       }
                                       if (*self_recovered) {
+                                          // Self-recovery materializes through
+                                          // RestoreFromStandbyStateCore directly,
+                                          // so advance the restore lifecycle to
+                                          // Ready before ActivateServing expects
+                                          // that edge.
+                                          wrapped_master_service
+                                              ->MarkReadyForServing();
                                           LOG(INFO) << "Supervisor: self OpLog "
                                                        "recovery restored "
                                                        "state before serve";
